@@ -1,0 +1,385 @@
+"""Synchronous HTTP client and submitted statement lifecycle."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+import time
+from collections.abc import Iterable, Mapping
+from copy import deepcopy
+from typing import Any, Self
+from urllib.parse import quote
+from uuid import UUID
+
+import httpx
+
+from ._errors import (
+    APIError,
+    Outcome,
+    ProtocolError,
+    ScopeDBError,
+    StatementCancelled,
+    StatementFailed,
+    TransportError,
+    WaitTimeoutError,
+)
+from ._result import ResultSet
+from ._table import AppendResult, encode_rows
+
+_TERMINAL = {"finished", "failed", "cancelled"}
+_ACTIVE = {"pending", "running"}
+
+
+def _positive(name: str, value: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive")
+    return value
+
+
+def _segment(value: str) -> str:
+    if not value or value in {".", ".."}:
+        raise ValueError("resource names must not be empty or dot segments")
+    return quote(value, safe="")
+
+
+class Client:
+    """A reusable synchronous client. Close it explicitly or use a with block.
+
+    timeout bounds each HTTP operation's inactivity, not total query duration.
+    A caller-provided http_client remains owned by the caller. Requests are never
+    retried automatically and redirects are not followed.
+    """
+
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 30.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        url = httpx.URL(endpoint)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.host
+            or url.userinfo
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError(
+                "endpoint must be an HTTP(S) URL without credentials, query, or fragment"
+            )
+        if api_key is not None and (not api_key.strip() or "\r" in api_key or "\n" in api_key):
+            raise ValueError("api_key must be nonempty and contain no newlines")
+        self._endpoint = str(url).rstrip("/") + "/"
+        self._timeout = _positive("timeout", timeout)
+        self._headers = {"Accept": "application/json", "User-Agent": "pyscopedb-python"}
+        if api_key is not None:
+            self._headers["Authorization"] = f"Bearer {api_key}"
+        self._owns_http = http_client is None
+        self._http = http_client if http_client is not None else httpx.Client()
+        self._closed = False
+
+    def __enter__(self) -> Self:
+        if self._closed:
+            raise RuntimeError("client is closed")
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close SDK-owned connections; leave a caller-owned HTTP client open."""
+        if not self._closed:
+            self._closed = True
+            if self._owns_http:
+                self._http.close()
+
+    def query(
+        self,
+        scopeql: str,
+        *,
+        wait_timeout: float | None = None,
+        max_elapsed_seconds: float | None = None,
+        max_estimated_seconds: float | None = None,
+    ) -> ResultSet:
+        """Submit once and wait for all rows. A wait timeout does not cancel execution.
+
+        wait_timeout starts after submission; use max_elapsed_seconds to limit
+        server execution. Exceptions during waiting retain the statement ID.
+        """
+        if wait_timeout is not None:
+            _positive("wait_timeout", wait_timeout)
+        return self.submit(
+            scopeql,
+            max_elapsed_seconds=max_elapsed_seconds,
+            max_estimated_seconds=max_estimated_seconds,
+        ).wait(timeout=wait_timeout)
+
+    def submit(
+        self,
+        scopeql: str,
+        *,
+        statement_id: str | UUID | None = None,
+        max_elapsed_seconds: float | None = None,
+        max_estimated_seconds: float | None = None,
+    ) -> StatementHandle:
+        """Submit once and return a handle using the ID confirmed by the server."""
+        if not scopeql.strip():
+            raise ValueError("scopeql must not be empty")
+        body: dict[str, Any] = {"statement": scopeql, "format": "json"}
+        if statement_id is not None:
+            body["statement_id"] = str(UUID(str(statement_id)))
+        for name, value in (
+            ("max_elapsed_seconds", max_elapsed_seconds),
+            ("max_estimated_seconds", max_estimated_seconds),
+        ):
+            if value is not None:
+                body[name] = _positive(name, value)
+        try:
+            snapshot = self._request("POST", "statements", body=json.dumps(body).encode())
+            handle = self.statement_handle(snapshot["statement_id"])
+            handle._remember(snapshot)
+            return handle
+        except ScopeDBError as exc:
+            if exc.statement_id is None:
+                exc.statement_id = body.get("statement_id")
+            if isinstance(exc, ProtocolError):
+                exc.outcome = "unknown"
+            raise
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ProtocolError(
+                "invalid statement submission response",
+                outcome="unknown",
+                statement_id=body.get("statement_id"),
+            ) from exc
+
+    def statement_handle(self, statement_id: str | UUID) -> StatementHandle:
+        """Resume observation of an existing statement without submitting it again."""
+        return StatementHandle(self, str(UUID(str(statement_id))))
+
+    def table(self, name: str, *, database: str = "scopedb", schema: str = "public") -> Table:
+        """Select an existing destination table for appends."""
+        return Table(self, name, database=database, schema=schema)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        content_type: str = "application/json",
+        request_timeout: float | None = None,
+    ) -> Any:
+        if self._closed:
+            raise RuntimeError("client is closed")
+        headers = dict(self._headers)
+        if body is not None:
+            headers.update(
+                {
+                    "Content-Type": content_type,
+                    "Content-Encoding": "gzip",
+                    "X-ScopeDB-Uncompressed-Content-Length": str(len(body)),
+                }
+            )
+            body = gzip.compress(body, mtime=0)
+        mutation = method != "GET"
+        try:
+            response = self._http.request(
+                method,
+                self._endpoint + "v1/" + path,
+                content=body,
+                headers=headers,
+                timeout=self._timeout if request_timeout is None else request_timeout,
+                follow_redirects=False,
+            )
+        except httpx.RequestError as exc:
+            raise TransportError(
+                "HTTP request failed", outcome="unknown" if mutation else None
+            ) from exc
+        if not response.is_success:
+            raise _api_error(response, mutation=mutation)
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ProtocolError(
+                "response is not valid JSON",
+                http_status=response.status_code,
+                request_id=response.headers.get("x-request-id"),
+                outcome="unknown" if mutation else None,
+            ) from exc
+
+
+class StatementHandle:
+    """Observe one submitted statement. A handle is intended for sequential use."""
+
+    def __init__(self, client: Client, statement_id: str) -> None:
+        self._client = client
+        self.statement_id = statement_id
+        self._snapshot: dict[str, Any] | None = None
+
+    def snapshot(self) -> dict[str, Any] | None:
+        """Return a caller-owned copy of the cached observation without HTTP."""
+        return deepcopy(self._snapshot)
+
+    def refresh(self) -> dict[str, Any]:
+        """Fetch one observation, or return the cached terminal state."""
+        return self._observe()
+
+    def cancel(self) -> dict[str, Any]:
+        """Request server cancellation; the returned state may already be finished."""
+        return self._observe(cancel=True)
+
+    def _observe(
+        self, *, cancel: bool = False, request_timeout: float | None = None
+    ) -> dict[str, Any]:
+        if self._snapshot is not None and self._snapshot["status"] in _TERMINAL:
+            return deepcopy(self._snapshot)
+        path = "statements/" + _segment(self.statement_id)
+        if cancel:
+            path += "/cancel"
+        try:
+            return self._remember(
+                self._client._request(
+                    "POST" if cancel else "GET",
+                    path + "?format=json",
+                    request_timeout=request_timeout,
+                )
+            )
+        except ScopeDBError as exc:
+            exc.statement_id = self.statement_id
+            raise
+
+    def _remember(self, snapshot: Any) -> dict[str, Any]:
+        try:
+            if str(UUID(snapshot["statement_id"])) != self.statement_id:
+                raise ValueError("statement ID mismatch")
+            if snapshot["status"] not in _TERMINAL | _ACTIVE:
+                raise ValueError("unsupported statement state")
+            if snapshot["status"] == "finished":
+                ResultSet._from_wire(snapshot["result_set"])
+            if snapshot["status"] == "failed":
+                error = snapshot["error"]
+                if not isinstance(error["message"], str) or not isinstance(error["code"], str):
+                    raise ValueError("invalid statement error")
+        except (KeyError, TypeError, ValueError, AttributeError, ProtocolError) as exc:
+            raise ProtocolError(
+                "invalid statement response", statement_id=self.statement_id
+            ) from exc
+        self._snapshot = deepcopy(snapshot)
+        return deepcopy(self._snapshot)
+
+    def wait(self, *, timeout: float | None = None, poll_interval: float = 0.1) -> ResultSet:
+        """Poll for a result; timeout only stops local waiting, preserving the handle.
+
+        HTTP inactivity is capped by the remaining wait budget. This is not a
+        hard wall-clock deadline for a response that continuously sends data.
+        """
+        _positive("poll_interval", poll_interval)
+        deadline = None if timeout is None else time.monotonic() + _positive("timeout", timeout)
+        while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise WaitTimeoutError(self.statement_id)
+            try:
+                snapshot = self._observe(
+                    request_timeout=None
+                    if remaining is None
+                    else min(remaining, self._client._timeout)
+                )
+            except TransportError as exc:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise WaitTimeoutError(self.statement_id) from exc
+                raise
+            status = snapshot["status"]
+            if status == "finished":
+                return ResultSet._from_wire(snapshot["result_set"])
+            if status == "failed":
+                error = snapshot["error"]
+                raise StatementFailed(
+                    error["message"],
+                    code=error["code"],
+                    details=error.get("details"),
+                    statement_id=self.statement_id,
+                )
+            if status == "cancelled":
+                raise StatementCancelled("statement was cancelled", statement_id=self.statement_id)
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            time.sleep(poll_interval if remaining is None else min(poll_interval, remaining))
+
+
+class Table:
+    """An existing table accepting one bounded batch per append call."""
+
+    def __init__(self, client: Client, name: str, *, database: str, schema: str) -> None:
+        self._client = client
+        self._path = "/".join(
+            (
+                "catalog",
+                "databases",
+                _segment(database),
+                "schemas",
+                _segment(schema),
+                "tables",
+                _segment(name),
+                "ingest",
+            )
+        )
+
+    def append(self, rows: Iterable[Mapping[str, Any]]) -> AppendResult:
+        """Encode JSON-compatible objects and wait for a confirmed commit.
+
+        Accepts at most 8 MiB of NDJSON and 200,000 rows. The complete batch is
+        validated locally before sending; there is no automatic splitting or retry.
+        """
+        body, count = encode_rows(rows)
+        payload = self._client._request(
+            "POST", self._path, body=body, content_type="application/x-ndjson"
+        )
+        if (
+            not isinstance(payload, dict)
+            or payload.get("status") != "committed"
+            or type(payload.get("num_rows_inserted")) is not int
+            or payload["num_rows_inserted"] != count
+        ):
+            raise ProtocolError(
+                "append response did not confirm all rows committed", outcome="unknown"
+            )
+        return AppendResult(count)
+
+
+def _api_error(response: httpx.Response, *, mutation: bool) -> APIError:
+    try:
+        envelope = response.json()
+    except ValueError:
+        envelope = {}
+    if not isinstance(envelope, dict):
+        envelope = {}
+    payload = envelope.get("error", envelope)
+    if not isinstance(payload, dict):
+        payload = {}
+    details = payload.get("details")
+    outcome: Outcome | None = None
+    if mutation:
+        state = details.get("status") if isinstance(details, dict) else None
+        if state == "rejected":
+            outcome = "rejected"
+        elif state == "unknown":
+            outcome = "unknown"
+        else:
+            # A gateway cannot prove whether a non-idempotent operation committed.
+            outcome = (
+                "rejected"
+                if 400 <= response.status_code < 500 and response.status_code not in {408, 429}
+                else "unknown"
+            )
+    message = payload.get("message")
+    return APIError(
+        message if isinstance(message, str) else f"HTTP {response.status_code}",
+        code=payload.get("code"),
+        details=details,
+        request_id=envelope.get("request_id") or response.headers.get("x-request-id"),
+        http_status=response.status_code,
+        outcome=outcome,
+    )
