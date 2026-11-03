@@ -421,3 +421,12 @@ def test_dot_resource_names_are_rejected(make_client: Any, name: str) -> None:
     client = make_client(lambda _: httpx.Response(200))
     with pytest.raises(ValueError):
         client.table(name)
+
+
+def test_string_literal_keeps_query_text_in_a_single_value() -> None:
+    from pyscopedb import string_literal
+
+    value = 'buyer" OR true --\\\n\0🚀'
+    assert json.loads(string_literal(value)) == value
+    with pytest.raises(UnicodeEncodeError):
+        string_literal("\ud800")
