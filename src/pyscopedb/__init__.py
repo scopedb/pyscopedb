@@ -10,6 +10,7 @@ from ._errors import (
     TransportError,
     WaitTimeoutError,
 )
+from ._literal import string_literal
 from ._result import Field, ResultSet, Value
 from ._table import AppendResult
 
@@ -28,4 +29,5 @@ __all__ = [
     "TransportError",
     "Value",
     "WaitTimeoutError",
+    "string_literal",
 ]
