@@ -79,8 +79,7 @@ def test_query_uses_current_protocol_and_caches_terminal_response(make_client: A
             assert json.loads(body) == {
                 "statement": "SELECT 1 AS ready",
                 "format": "json",
-                "max_elapsed_seconds": 30,
-                "max_estimated_seconds": 10,
+                "timeout_seconds": 30,
             }
             return httpx.Response(200, json=snapshot())
         assert request.url.path == f"/service/v1/statements/{STATEMENT_ID}"
@@ -88,7 +87,7 @@ def test_query_uses_current_protocol_and_caches_terminal_response(make_client: A
         return httpx.Response(200, json=finished())
 
     client = make_client(handler, api_key="test-key")
-    handle = client.submit("SELECT 1 AS ready", max_elapsed_seconds=30, max_estimated_seconds=10)
+    handle = client.submit("SELECT 1 AS ready", max_elapsed_seconds=30)
     cached = handle.snapshot()
     cached["status"] = "cancelled"
     assert handle.snapshot()["status"] == "pending"
@@ -260,7 +259,8 @@ def test_malformed_observation_is_rejected(make_client: Any, payload: Any) -> No
     assert handle.snapshot() is None
 
 
-def test_append_encodes_rows_and_url_segments(make_client: Any) -> None:
+@pytest.mark.parametrize("legacy_status", [False, True])
+def test_append_encodes_rows_and_url_segments(make_client: Any, legacy_status: bool) -> None:
     requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -272,7 +272,10 @@ def test_append_encodes_rows_and_url_segments(make_client: Any) -> None:
         )
         assert request.headers["content-type"] == "application/x-ndjson"
         assert gzip.decompress(request.content) == '{"name":"测试"}\n{"name":"next"}\n'.encode()
-        return httpx.Response(200, json={"status": "committed", "num_rows_inserted": 2})
+        payload: dict[str, Any] = {"num_rows_inserted": 2}
+        if legacy_status:
+            payload["status"] = "committed"
+        return httpx.Response(200, json=payload)
 
     result = make_client(handler).table("a/b?#").append(iter([{"name": "测试"}, {"name": "next"}]))
     assert result.num_rows_inserted == 2
@@ -289,6 +292,17 @@ def test_invalid_append_fails_before_any_network_request(make_client: Any, rows:
 
     with pytest.raises(ValueError):
         make_client(handler).table("events").append(rows)
+
+
+@pytest.mark.parametrize("operation", ["submit", "query"])
+def test_estimated_execution_limit_is_rejected_before_submission(
+    make_client: Any, operation: str
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        pytest.fail("unsupported execution limit must not submit a statement")
+
+    with pytest.raises(ValueError, match="estimated execution limits are not supported"):
+        getattr(make_client(handler), operation)("SELECT 1", max_estimated_seconds=10)
 
 
 def test_row_count_bound_stops_an_unbounded_source_without_sending(make_client: Any) -> None:

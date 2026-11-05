@@ -131,12 +131,12 @@ class Client:
         body: dict[str, Any] = {"statement": scopeql, "format": "json"}
         if statement_id is not None:
             body["statement_id"] = str(UUID(str(statement_id)))
-        for name, value in (
-            ("max_elapsed_seconds", max_elapsed_seconds),
-            ("max_estimated_seconds", max_estimated_seconds),
-        ):
-            if value is not None:
-                body[name] = _positive(name, value)
+        if max_estimated_seconds is not None:
+            raise ValueError(
+                "estimated execution limits are not supported; use max_elapsed_seconds"
+            )
+        if max_elapsed_seconds is not None:
+            body["timeout_seconds"] = _positive("max_elapsed_seconds", max_elapsed_seconds)
         try:
             snapshot = self._request("POST", "statements", body=json.dumps(body).encode())
             handle = self.statement_handle(snapshot["statement_id"])
@@ -339,7 +339,7 @@ class Table:
         )
         if (
             not isinstance(payload, dict)
-            or payload.get("status") != "committed"
+            or payload.get("status", "committed") != "committed"
             or type(payload.get("num_rows_inserted")) is not int
             or payload["num_rows_inserted"] != count
         ):
