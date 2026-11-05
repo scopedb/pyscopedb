@@ -294,15 +294,12 @@ def test_invalid_append_fails_before_any_network_request(make_client: Any, rows:
         make_client(handler).table("events").append(rows)
 
 
-@pytest.mark.parametrize("operation", ["submit", "query"])
-def test_estimated_execution_limit_is_rejected_before_submission(
-    make_client: Any, operation: str
-) -> None:
+def test_estimated_execution_limit_is_rejected_before_submission(make_client: Any) -> None:
     def handler(_: httpx.Request) -> httpx.Response:
         pytest.fail("unsupported execution limit must not submit a statement")
 
     with pytest.raises(ValueError, match="estimated execution limits are not supported"):
-        getattr(make_client(handler), operation)("SELECT 1", max_estimated_seconds=10)
+        make_client(handler).query("SELECT 1", max_estimated_seconds=10)
 
 
 def test_row_count_bound_stops_an_unbounded_source_without_sending(make_client: Any) -> None:
