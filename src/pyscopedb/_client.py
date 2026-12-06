@@ -218,6 +218,7 @@ class StatementHandle:
         self._client = client
         self.statement_id = statement_id
         self._snapshot: dict[str, Any] | None = None
+        self._pending_chunked: dict[str, Any] | None = None
         self._cancel_result: dict[str, Any] | None = None
 
     def snapshot(self) -> dict[str, Any] | None:
@@ -232,6 +233,8 @@ class StatementHandle:
         """Request server cancellation; the returned state may already be finished."""
         if self._snapshot is not None and self._snapshot["status"] in _TERMINAL:
             return {"statement_id": self.statement_id, "status": self._snapshot["status"]}
+        if self._pending_chunked is not None:
+            return {"statement_id": self.statement_id, "status": "finished"}
         if self._cancel_result is not None:
             return deepcopy(self._cancel_result)
 
@@ -263,26 +266,81 @@ class StatementHandle:
         self._cancel_result = result
         return deepcopy(self._cancel_result)
 
-    def _observe(self, *, request_timeout: float | None = None) -> dict[str, Any]:
+    def _remaining_timeout(
+        self, deadline: float | None, request_timeout: float | None
+    ) -> float | None:
+        if deadline is None:
+            return request_timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WaitTimeoutError(self.statement_id)
+        timeout = min(remaining, self._client._timeout)
+        return timeout if request_timeout is None else min(timeout, request_timeout)
+
+    def _observe(
+        self, *, deadline: float | None = None, request_timeout: float | None = None
+    ) -> dict[str, Any]:
         if self._snapshot is not None and self._snapshot["status"] in _TERMINAL:
             return deepcopy(self._snapshot)
         path = "statements/" + _segment(self.statement_id)
         try:
-            return self._remember(
-                self._client._request("GET", path, request_timeout=request_timeout)
-            )
+            if self._pending_chunked is None:
+                snapshot = self._client._request(
+                    "GET", path, request_timeout=self._remaining_timeout(deadline, request_timeout)
+                )
+                self._remember(snapshot)
+            if self._pending_chunked is not None:
+                return self._hydrate_chunks(self._pending_chunked, path, deadline, request_timeout)
+            assert self._snapshot is not None
+            return deepcopy(self._snapshot)
         except ScopeDBError as exc:
             exc.statement_id = self.statement_id
             raise
 
-    def _remember(self, snapshot: Any) -> dict[str, Any]:
+    def _hydrate_chunks(
+        self,
+        pending: dict[str, Any],
+        path: str,
+        deadline: float | None,
+        request_timeout: float | None,
+    ) -> dict[str, Any]:
+        result = pending["result_set"]
+        num_fields = len(result["metadata"]["fields"])
+        rows = []
+        for index, chunk in enumerate(result["chunks"]):
+            payload = self._client._request(
+                "GET",
+                f"{path}/chunks/{index}",
+                request_timeout=self._remaining_timeout(deadline, request_timeout),
+            )
+            rows.extend(
+                ResultSet._validate_chunk_rows(
+                    payload, num_fields=num_fields, expected_count=chunk["num_rows"]
+                )
+            )
+        self._remaining_timeout(deadline, request_timeout)
+        materialized = deepcopy(pending)
+        result = materialized["result_set"]
+        del result["chunks"]
+        result.update(delivery="inline", rows=rows)
+        ResultSet._from_wire(result)
+        self._snapshot = materialized
+        self._pending_chunked = None
+        return deepcopy(materialized)
+
+    def _remember(self, snapshot: Any) -> None:
         try:
             if str(UUID(snapshot["statement_id"])) != self.statement_id:
                 raise ValueError("statement ID mismatch")
             if snapshot["status"] not in _TERMINAL | _ACTIVE:
                 raise ValueError("unsupported statement state")
             if snapshot["status"] == "finished":
-                ResultSet._from_wire(snapshot["result_set"])
+                result = snapshot["result_set"]
+                if isinstance(result, dict) and result.get("delivery") == "chunked":
+                    ResultSet._validate_chunked_manifest(result)
+                    self._pending_chunked = deepcopy(snapshot)
+                    return
+                ResultSet._from_wire(result)
             if snapshot["status"] == "failed":
                 error = snapshot["error"]
                 if not isinstance(error["message"], str) or not isinstance(error["code"], str):
@@ -292,7 +350,6 @@ class StatementHandle:
                 "invalid statement response", statement_id=self.statement_id
             ) from exc
         self._snapshot = deepcopy(snapshot)
-        return deepcopy(self._snapshot)
 
     def wait(self, *, timeout: float | None = None, poll_interval: float = 0.1) -> ResultSet:
         """Poll for a result; timeout only stops local waiting, preserving the handle.
@@ -303,21 +360,15 @@ class StatementHandle:
         _positive("poll_interval", poll_interval)
         deadline = None if timeout is None else time.monotonic() + _positive("timeout", timeout)
         if (
-            (self._snapshot is None or self._snapshot["status"] not in _TERMINAL)
+            self._pending_chunked is None
+            and (self._snapshot is None or self._snapshot["status"] not in _TERMINAL)
             and self._cancel_result is not None
             and self._cancel_result["status"] == "cancelled"
         ):
             raise StatementCancelled("statement was cancelled", statement_id=self.statement_id)
         while True:
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                raise WaitTimeoutError(self.statement_id)
             try:
-                snapshot = self._observe(
-                    request_timeout=None
-                    if remaining is None
-                    else min(remaining, self._client._timeout)
-                )
+                snapshot = self._observe(deadline=deadline)
             except TransportError as exc:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise WaitTimeoutError(self.statement_id) from exc

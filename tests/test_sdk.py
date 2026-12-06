@@ -98,15 +98,169 @@ def test_query_uses_current_protocol_and_caches_terminal_response(make_client: A
     assert len(requests) == 2
 
 
-def test_query_accepts_immediate_results_without_polling(make_client: Any) -> None:
+@pytest.mark.parametrize("delivery", [{}, {"delivery": "inline"}])
+def test_query_accepts_immediate_results_without_polling(make_client: Any, delivery: Any) -> None:
+    payload = finished()
+    payload["result_set"].update(delivery)
     calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.method)
-        return httpx.Response(200, json=finished())
+        return httpx.Response(200, json=payload)
 
     assert make_client(handler).query("SELECT 1 AS ready").to_objects() == [{"ready": 1}]
     assert calls == ["POST"]
+
+
+def chunked(*counts: int) -> dict[str, Any]:
+    payload = finished()
+    result = payload["result_set"]
+    del result["rows"]
+    result["metadata"]["num_rows"] = sum(counts)
+    result.update(
+        delivery="chunked",
+        chunks=[{"num_rows": count, "uncompressed_bytes": 32} for count in counts],
+    )
+    return payload
+
+
+@pytest.mark.parametrize("immediate", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_chunked_delivery(make_client: Any, immediate: bool, empty: bool) -> None:
+    manifest = chunked() if empty else chunked(1, 2)
+    rows = [] if empty else [["1"], [None], ["3"]]
+    expected = finished(rows=rows)
+    expected["result_set"]["delivery"] = "inline"
+    base = "/service/v1/statements"
+    path = f"{base}/{STATEMENT_ID}"
+    calls = []
+    replies = [manifest if immediate else snapshot()]
+    if not immediate:
+        replies.append(manifest)
+    if not empty:
+        replies.extend([{"rows": rows[:1]}, {"rows": rows[1:]}])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        assert not request.url.query
+        return httpx.Response(200, json=replies.pop(0))
+
+    handle = make_client(handler).submit("SELECT ready")
+    assert calls == [("POST", base)]
+    summary = {"statement_id": STATEMENT_ID, "status": "finished"}
+    if immediate:
+        assert handle.snapshot() is None
+        assert handle.cancel() == summary
+        assert calls == [("POST", base)]
+        assert handle.refresh() == expected
+    assert handle.wait().to_values() == ([] if empty else [[1], [None], [3]])
+    assert handle.snapshot() == expected
+    assert handle.refresh() == expected
+    assert handle.cancel() == summary
+    expected_calls = [("POST", base)]
+    if not immediate:
+        expected_calls.append(("GET", path))
+    if not empty:
+        expected_calls.extend([("GET", path + "/chunks/0"), ("GET", path + "/chunks/1")])
+    assert calls == expected_calls
+
+
+@pytest.mark.parametrize("failure", ["between", "read_timeout", "late_final", "http_503"])
+def test_chunk_failure_preserves_manifest_for_retry(
+    make_client: Any, monkeypatch: Any, failure: str
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr("pyscopedb._client.time.monotonic", lambda: clock[0])
+    path = f"/service/v1/statements/{STATEMENT_ID}"
+    calls = []
+    retry = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == path:
+            assert request.extensions["timeout"]["read"] == 4
+            clock[0] += 2
+            return httpx.Response(200, json=chunked(1, 1))
+        if request.url.path == path + "/chunks/0":
+            if not retry:
+                assert request.extensions["timeout"]["read"] == 3
+                clock[0] += 3 if failure == "between" else 1
+            return httpx.Response(200, json={"rows": [["1"]]})
+        assert request.url.path == path + "/chunks/1"
+        if not retry:
+            assert request.extensions["timeout"]["read"] == 2
+            if failure == "http_503":
+                return httpx.Response(503)
+            clock[0] += 3
+            if failure == "read_timeout":
+                raise httpx.ReadTimeout("read timed out", request=request)
+        return httpx.Response(200, json={"rows": [["2"]]})
+
+    handle = make_client(handler, timeout=4).statement_handle(STATEMENT_ID)
+    with pytest.raises(APIError if failure == "http_503" else WaitTimeoutError) as caught:
+        handle.wait(timeout=5)
+    assert caught.value.statement_id == STATEMENT_ID
+    assert handle.snapshot() is None
+    chunks = [path + "/chunks/0", path + "/chunks/1"]
+    assert calls == [path, *(chunks[:1] if failure == "between" else chunks)]
+    calls.clear()
+    retry = True
+    assert handle.wait().to_values() == [[1], [2]]
+    assert calls == chunks
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"delivery": "unknown", "rows": [["1"]]},
+        {"delivery": None, "rows": [["1"]]},
+        {"format": "csv"},
+        {"metadata": {"fields": {}, "num_rows": 1}},
+        {"metadata": {"fields": [], "num_rows": True}},
+        {"metadata": {"fields": [], "num_rows": -1}},
+        {"chunks": {}},
+        {"chunks": [None]},
+        {"chunks": [{"num_rows": 2, "uncompressed_bytes": 0}]},
+        {"chunks": [{"num_rows": -1, "uncompressed_bytes": 0}]},
+        {"chunks": [{"num_rows": True, "uncompressed_bytes": 0}]},
+        {"chunks": [{"num_rows": 1, "uncompressed_bytes": -1}]},
+        {"chunks": [{"num_rows": 1, "uncompressed_bytes": False}]},
+    ],
+)
+def test_invalid_result_delivery_on_submission(make_client: Any, change: Any) -> None:
+    payload = chunked(1)
+    payload["result_set"].update(change)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        return httpx.Response(200, json=payload)
+
+    with pytest.raises(ProtocolError) as caught:
+        make_client(handler).submit("SELECT 1")
+    assert caught.value.statement_id == STATEMENT_ID
+    assert caught.value.outcome == "unknown"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [[], {}, {"rows": {}}, {"rows": []}, {"rows": ["1"]}, {"rows": [[]]}, {"rows": [[1]]}],
+)
+def test_invalid_chunk_rows_preserve_pending_result(make_client: Any, payload: Any) -> None:
+    replies = iter([chunked(1), payload, {"rows": [["1"]]}])
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json=next(replies))
+
+    handle = make_client(handler).submit("SELECT 1")
+    with pytest.raises(ProtocolError, match="invalid statement result set") as caught:
+        handle.refresh()
+    assert caught.value.statement_id == STATEMENT_ID
+    assert handle.snapshot() is None
+    assert handle.refresh()["result_set"]["rows"] == [["1"]]
+    base = "/service/v1/statements"
+    assert calls == [("POST", base)] + [("GET", f"{base}/{STATEMENT_ID}/chunks/0")] * 2
 
 
 def test_submission_keeps_server_confirmed_id_on_invalid_result(make_client: Any) -> None:
