@@ -94,7 +94,7 @@ def test_query_uses_current_protocol_and_caches_terminal_response(make_client: A
     assert handle.snapshot()["status"] == "pending"
     assert handle.wait().first() == {"ready": 1}
     assert handle.wait().to_values() == [[1]]
-    assert handle.cancel()["status"] == "finished"
+    assert handle.cancel() == {"statement_id": STATEMENT_ID, "status": "finished"}
     assert len(requests) == 2
 
 
@@ -126,26 +126,104 @@ def test_submission_uses_server_confirmed_id(make_client: Any) -> None:
     assert handle.wait().first() == {"ready": 1}
 
 
-def test_resume_and_cancel_use_existing_statement(make_client: Any) -> None:
+@pytest.mark.parametrize("status", ["cancelled", "finished"])
+def test_resume_and_cancel_use_existing_statement(make_client: Any, status: str) -> None:
     requests = []
+    payload = finished() if status == "finished" else snapshot(status)
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.url.path.endswith("/cancel"):
             assert request.method == "POST"
             assert not request.url.query
-            return httpx.Response(200, json=snapshot("cancelled"))
+            return httpx.Response(200, json=payload)
         assert request.method == "GET"
         return httpx.Response(200, json=snapshot("running"))
 
     handle = make_client(handler).statement_handle(STATEMENT_ID)
     assert handle.snapshot() is None
     assert handle.refresh()["status"] == "running"
-    assert handle.cancel()["status"] == "cancelled"
+    assert handle.cancel() == {"statement_id": STATEMENT_ID, "status": status}
+    assert handle.snapshot() == payload
+    if status == "cancelled":
+        with pytest.raises(StatementCancelled) as caught:
+            handle.wait()
+        assert caught.value.statement_id == STATEMENT_ID
+    else:
+        assert handle.wait().first() == {"ready": 1}
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_slim_cancelled_preserves_snapshot(make_client: Any, cached: bool) -> None:
+    summary = {"statement_id": STATEMENT_ID, "status": "cancelled"}
+    path = f"/service/v1/statements/{STATEMENT_ID}"
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return httpx.Response(200, json=snapshot("running") if request.method == "GET" else summary)
+
+    handle = make_client(handler).statement_handle(STATEMENT_ID)
+    previous = handle.refresh() if cached else None
+    result = handle.cancel()
+    assert result == summary
+    result["status"] = "finished"
+    assert handle.cancel() == summary
+    assert handle.snapshot() == previous
     with pytest.raises(StatementCancelled) as caught:
         handle.wait()
     assert caught.value.statement_id == STATEMENT_ID
-    assert len(requests) == 2
+    assert requests == ([("GET", path)] if cached else []) + [("POST", path + "/cancel")]
+
+
+@pytest.mark.parametrize("status", ["finished", "failed"])
+def test_wait_fetches_details_after_slim_cancel(make_client: Any, status: str) -> None:
+    summary = {"statement_id": STATEMENT_ID, "status": status}
+    payload = (
+        finished()
+        if status == "finished"
+        else snapshot("failed", error={"message": "execution failed", "code": "query_error"})
+    )
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return httpx.Response(200, json=summary if request.method == "POST" else payload)
+
+    handle = make_client(handler).statement_handle(STATEMENT_ID)
+    assert handle.cancel() == summary
+    assert handle.cancel() == summary
+    assert handle.snapshot() is None
+    if status == "finished":
+        assert handle.wait().first() == {"ready": 1}
+    else:
+        with pytest.raises(StatementFailed, match="execution failed") as caught:
+            handle.wait()
+        assert caught.value.code == "query_error"
+        assert caught.value.statement_id == STATEMENT_ID
+    path = f"/service/v1/statements/{STATEMENT_ID}"
+    assert requests == [("POST", path + "/cancel"), ("GET", path)]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"statement_id": "01940000-0000-7000-8000-000000000002", "status": "cancelled"},
+        {"statement_id": "invalid", "status": "cancelled"},
+        {"statement_id": 1, "status": "cancelled"},
+        {"status": "cancelled"},
+        {"statement_id": STATEMENT_ID, "status": "running"},
+        {"statement_id": STATEMENT_ID, "status": []},
+        {"statement_id": STATEMENT_ID},
+    ],
+)
+def test_malformed_cancel_response_is_rejected(make_client: Any, payload: Any) -> None:
+    handle = make_client(lambda _: httpx.Response(200, json=payload)).statement_handle(STATEMENT_ID)
+    with pytest.raises(ProtocolError, match="invalid statement cancellation response") as caught:
+        handle.cancel()
+    assert caught.value.statement_id == STATEMENT_ID
 
 
 def test_statement_failure_preserves_unknown_server_code(make_client: Any) -> None:

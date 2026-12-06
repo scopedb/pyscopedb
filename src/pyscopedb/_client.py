@@ -218,6 +218,7 @@ class StatementHandle:
         self._client = client
         self.statement_id = statement_id
         self._snapshot: dict[str, Any] | None = None
+        self._cancel_result: dict[str, Any] | None = None
 
     def snapshot(self) -> dict[str, Any] | None:
         """Return a caller-owned copy of the cached observation without HTTP."""
@@ -229,23 +230,46 @@ class StatementHandle:
 
     def cancel(self) -> dict[str, Any]:
         """Request server cancellation; the returned state may already be finished."""
-        return self._observe(cancel=True)
+        if self._snapshot is not None and self._snapshot["status"] in _TERMINAL:
+            return {"statement_id": self.statement_id, "status": self._snapshot["status"]}
+        if self._cancel_result is not None:
+            return deepcopy(self._cancel_result)
 
-    def _observe(
-        self, *, cancel: bool = False, request_timeout: float | None = None
-    ) -> dict[str, Any]:
+        path = "statements/" + _segment(self.statement_id) + "/cancel"
+        try:
+            payload = self._client._request("POST", path)
+        except ScopeDBError as exc:
+            exc.statement_id = self.statement_id
+            raise
+
+        try:
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("statement_id"), str)
+                or str(UUID(payload["statement_id"])) != self.statement_id
+                or not isinstance(payload.get("status"), str)
+                or payload["status"] not in _TERMINAL
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise ProtocolError(
+                "invalid statement cancellation response", statement_id=self.statement_id
+            ) from exc
+
+        result = {"statement_id": self.statement_id, "status": payload["status"]}
+        if "created_at" in payload:
+            self._remember(payload)
+            return result
+        self._cancel_result = result
+        return deepcopy(self._cancel_result)
+
+    def _observe(self, *, request_timeout: float | None = None) -> dict[str, Any]:
         if self._snapshot is not None and self._snapshot["status"] in _TERMINAL:
             return deepcopy(self._snapshot)
         path = "statements/" + _segment(self.statement_id)
-        if cancel:
-            path += "/cancel"
         try:
             return self._remember(
-                self._client._request(
-                    "POST" if cancel else "GET",
-                    path,
-                    request_timeout=request_timeout,
-                )
+                self._client._request("GET", path, request_timeout=request_timeout)
             )
         except ScopeDBError as exc:
             exc.statement_id = self.statement_id
@@ -278,6 +302,12 @@ class StatementHandle:
         """
         _positive("poll_interval", poll_interval)
         deadline = None if timeout is None else time.monotonic() + _positive("timeout", timeout)
+        if (
+            (self._snapshot is None or self._snapshot["status"] not in _TERMINAL)
+            and self._cancel_result is not None
+            and self._cancel_result["status"] == "cancelled"
+        ):
+            raise StatementCancelled("statement was cancelled", statement_id=self.statement_id)
         while True:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
