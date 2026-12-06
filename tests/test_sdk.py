@@ -32,6 +32,7 @@ def snapshot(status: str = "pending", **extra: Any) -> dict[str, Any]:
 def finished(
     fields: list[tuple[str, str]] | None = None,
     rows: list[list[str | None]] | None = None,
+    **extra: Any,
 ) -> dict[str, Any]:
     if fields is None:
         fields = [("ready", "int")]
@@ -39,6 +40,7 @@ def finished(
         rows = [["1"]]
     return snapshot(
         "finished",
+        **extra,
         result_set={
             "metadata": {
                 "fields": [{"name": name, "data_type": kind} for name, kind in fields],
@@ -124,6 +126,23 @@ def test_submission_uses_server_confirmed_id(make_client: Any) -> None:
     handle = client.submit("SELECT 1", statement_id="01940000-0000-7000-8000-000000000002")
     assert handle.statement_id == STATEMENT_ID
     assert handle.wait().first() == {"ready": 1}
+
+
+def test_statement_ids_are_opaque(make_client: Any) -> None:
+    signed_id = STATEMENT_ID + "." + "a" * 64
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json=snapshot(statement_id=signed_id))
+        assert request.url.path == f"/service/v1/statements/{signed_id}"
+        return httpx.Response(200, json=finished(statement_id=signed_id))
+
+    client = make_client(handler)
+    handle = client.submit("SELECT 1 AS ready")
+    assert handle.statement_id == signed_id
+    assert handle.snapshot()["statement_id"] == signed_id
+    assert handle.wait().first() == {"ready": 1}
+    assert client.statement_handle(signed_id).statement_id == signed_id
 
 
 def test_resume_and_cancel_use_existing_statement(make_client: Any) -> None:

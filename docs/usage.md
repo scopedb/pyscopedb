@@ -27,12 +27,12 @@ print(handle.snapshot())  # Cached observation; no request.
 print(handle.refresh())  # One HTTP request while active.
 result = handle.wait(timeout=60)
 
-# Resume after retaining the server-confirmed UUID.
+# Resume after retaining the opaque server-assigned ID.
 handle = client.statement_handle(handle.statement_id)
 result = handle.wait()
 ```
 
-`submit()` accepts an optional UUID `statement_id`, plus finite positive `max_elapsed_seconds` and `max_estimated_seconds` server limits. The handle uses the UUID returned by the server. `query()` is a convenience for submission followed by waiting and accepts the same execution limits, with `wait_timeout` for local waiting. Local waiting starts after submission. Failed HTTP observations preserve the handle and its cached state, so callers can observe the same execution again instead of submitting a second statement.
+`submit()` accepts an optional UUID `statement_id` supply hint, plus finite positive `max_elapsed_seconds` and `max_estimated_seconds` server limits. The handle uses the ID returned by the server, which is opaque: keys restricted to selected tables identify statements as `<statement-uuid>.<ownership-tag>`, so store it as a string and pass it back unchanged. `query()` is a convenience for submission followed by waiting and accepts the same execution limits, with `wait_timeout` for local waiting. Local waiting starts after submission. Failed HTTP observations preserve the handle and its cached state, so callers can observe the same execution again instead of submitting a second statement.
 
 `wait(timeout=None, poll_interval=0.1)` polls until completion. A finite timeout caps sleeps and each HTTP inactivity timeout by the remaining budget. A continuously streaming response can exceed this budget, so it is not a hard wall-clock deadline. `WaitTimeoutError.statement_id` identifies the execution that may still be running. A local timeout or interruption does not cancel the server statement; call `handle.cancel()` explicitly when cancellation is desired. Cancellation returns the observed state, which may already be finished or failed. Terminal observations are cached, including complete results. Handles are intended for sequential use.
 

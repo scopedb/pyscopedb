@@ -156,8 +156,13 @@ class Client:
             ) from exc
 
     def statement_handle(self, statement_id: str | UUID) -> StatementHandle:
-        """Resume observation of an existing statement without submitting it again."""
-        return StatementHandle(self, str(UUID(str(statement_id))))
+        """Resume observation of an existing statement without submitting it again.
+
+        The ID is opaque: pass back the value from a handle or error unchanged,
+        because keys restricted to selected tables identify statements as
+        ``<statement-uuid>.<ownership-tag>``.
+        """
+        return StatementHandle(self, str(statement_id))
 
     def table(self, name: str, *, database: str = "scopedb", schema: str = "public") -> Table:
         """Select an existing destination table for appends."""
@@ -253,7 +258,10 @@ class StatementHandle:
 
     def _remember(self, snapshot: Any) -> dict[str, Any]:
         try:
-            if str(UUID(snapshot["statement_id"])) != self.statement_id:
+            if (
+                not isinstance(snapshot["statement_id"], str)
+                or snapshot["statement_id"] != self.statement_id
+            ):
                 raise ValueError("statement ID mismatch")
             if snapshot["status"] not in _TERMINAL | _ACTIVE:
                 raise ValueError("unsupported statement state")
