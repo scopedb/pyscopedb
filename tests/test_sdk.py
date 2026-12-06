@@ -84,7 +84,7 @@ def test_query_uses_current_protocol_and_caches_terminal_response(make_client: A
             }
             return httpx.Response(200, json=snapshot())
         assert request.url.path == f"/service/v1/statements/{STATEMENT_ID}"
-        assert request.url.params["format"] == "json"
+        assert not request.url.query
         return httpx.Response(200, json=finished())
 
     client = make_client(handler, api_key="test-key")
@@ -133,7 +133,7 @@ def test_resume_and_cancel_use_existing_statement(make_client: Any) -> None:
         requests.append(request)
         if request.url.path.endswith("/cancel"):
             assert request.method == "POST"
-            assert request.url.params["format"] == "json"
+            assert not request.url.query
             return httpx.Response(200, json=snapshot("cancelled"))
         assert request.method == "GET"
         return httpx.Response(200, json=snapshot("running"))

@@ -243,7 +243,7 @@ class StatementHandle:
             return self._remember(
                 self._client._request(
                     "POST" if cancel else "GET",
-                    path + "?format=json",
+                    path,
                     request_timeout=request_timeout,
                 )
             )
