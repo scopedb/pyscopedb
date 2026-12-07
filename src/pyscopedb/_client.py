@@ -156,11 +156,7 @@ class Client:
             ) from exc
 
     def statement_handle(self, statement_id: str | UUID) -> StatementHandle:
-        """Resume observation of an existing statement without submitting it again.
-
-        The ID is opaque: pass back the value from a handle or error unchanged,
-        because keys restricted to selected tables add an ownership suffix.
-        """
+        """Resume observation of an existing statement without submitting it again."""
         return StatementHandle(self, str(statement_id))
 
     def table(self, name: str, *, database: str = "scopedb", schema: str = "public") -> Table:
