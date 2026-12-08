@@ -14,6 +14,7 @@ from pyscopedb import (
     ProtocolError,
     StatementCancelled,
     StatementFailed,
+    TableStats,
     TransportError,
     WaitTimeoutError,
 )
@@ -288,6 +289,71 @@ def test_append_encodes_rows_and_url_segments(make_client: Any) -> None:
     result = make_client(handler).table("a/b?#").append(iter([{"name": "测试"}, {"name": "next"}]))
     assert result.num_rows_inserted == 2
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "name,options,path",
+    [
+        ("events", {}, b"scopedb/schemas/public/tables/events/stats"),
+        (
+            "events#1",
+            {"database": "a/b", "schema": "x ?"},
+            b"a%2Fb/schemas/x%20%3F/tables/events%231/stats",
+        ),
+    ],
+)
+def test_table_stats(make_client: Any, name: str, options: dict[str, str], path: bytes) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.raw_path == b"/service/v1/catalog/databases/" + path
+        return httpx.Response(
+            200, json={"num_rows": 9, "compressed_bytes": 20, "uncompressed_bytes": 40}
+        )
+
+    assert make_client(handler).table(name, **options).stats() == TableStats(9, 20, 40)
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        (
+            {"num_rows": None, "compressed_bytes": None, "uncompressed_bytes": None},
+            TableStats(0, 0, 0),
+        ),
+        ({"num_rows": 8, "compressed_bytes": None, "uncompressed_bytes": 17}, TableStats(8, 0, 17)),
+    ],
+)
+def test_table_stats_maps_nulls_to_zero(
+    make_client: Any, payload: Any, expected: TableStats
+) -> None:
+    table = make_client(lambda _: httpx.Response(200, json=payload)).table("events")
+    assert table.stats() == expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"num_rows": 1, "compressed_bytes": 2},
+        {"num_rows": False, "compressed_bytes": 2, "uncompressed_bytes": 3},
+        {"num_rows": 1, "compressed_bytes": 2.0, "uncompressed_bytes": 3},
+        {"num_rows": 1, "compressed_bytes": 2, "uncompressed_bytes": "3"},
+        {"num_rows": -1, "compressed_bytes": 2, "uncompressed_bytes": 3},
+    ],
+)
+def test_invalid_table_stats(make_client: Any, payload: Any) -> None:
+    table = make_client(lambda _: httpx.Response(200, json=payload)).table("events")
+    with pytest.raises(ProtocolError):
+        table.stats()
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_table_stats_http_error(make_client: Any, status: int) -> None:
+    table = make_client(lambda _: httpx.Response(status)).table("events")
+    with pytest.raises(APIError) as caught:
+        table.stats()
+    assert caught.value.http_status == status
+    assert caught.value.outcome is None
 
 
 @pytest.mark.parametrize(

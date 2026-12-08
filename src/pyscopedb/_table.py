@@ -1,4 +1,4 @@
-"""Bounded NDJSON encoding for a single atomic append request."""
+"""Table statistics and bounded NDJSON appends."""
 
 import json
 from collections.abc import Iterable, Mapping
@@ -15,6 +15,15 @@ class AppendResult:
     """A confirmed commit for every row in one append request."""
 
     num_rows_inserted: int
+
+
+@dataclass(frozen=True)
+class TableStats:
+    """Row count and storage sizes reported for a table."""
+
+    num_rows: int
+    compressed_bytes: int
+    uncompressed_bytes: int
 
 
 def encode_rows(rows: Iterable[Mapping[str, Any]]) -> tuple[bytes, int]:
