@@ -72,6 +72,9 @@ def test_query_uses_current_protocol_and_caches_terminal_response(make_client: A
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         assert request.headers["authorization"] == "Bearer test-key"
+        client_header = request.headers["x-scopedb-client"]
+        assert client_header.startswith("pyscopedb/")
+        assert client_header != "pyscopedb/"
         if request.method == "POST":
             assert request.url.path == "/service/v1/statements"
             body = gzip.decompress(request.content)
