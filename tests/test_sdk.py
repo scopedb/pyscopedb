@@ -1,7 +1,9 @@
 import gzip
 import json
 from collections.abc import Callable, Iterator
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -15,6 +17,7 @@ from pyscopedb import (
     TransportError,
     WaitTimeoutError,
 )
+from pyscopedb._client import _sdk_version
 
 STATEMENT_ID = "01940000-0000-7000-8000-000000000001"
 
@@ -66,12 +69,18 @@ def make_client() -> Iterator[Callable[..., Client]]:
         http.close()
 
 
+def test_sdk_version_without_package_metadata() -> None:
+    with patch("pyscopedb._client.version", side_effect=PackageNotFoundError):
+        assert _sdk_version() == "dev"
+
+
 def test_query_uses_current_protocol_and_caches_terminal_response(make_client: Any) -> None:
     requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         assert request.headers["authorization"] == "Bearer test-key"
+        assert request.headers["x-scopedb-client"] == f"pyscopedb/{version('pyscopedb')}"
         if request.method == "POST":
             assert request.url.path == "/service/v1/statements"
             body = gzip.decompress(request.content)
@@ -132,6 +141,7 @@ def test_resume_and_cancel_use_existing_statement(make_client: Any) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.url.path.endswith("/cancel"):
+            assert request.headers["x-scopedb-client"] == f"pyscopedb/{version('pyscopedb')}"
             assert request.method == "POST"
             assert request.url.params["format"] == "json"
             return httpx.Response(200, json=snapshot("cancelled"))
@@ -271,6 +281,7 @@ def test_append_encodes_rows_and_url_segments(make_client: Any) -> None:
             == b"/service/v1/catalog/databases/scopedb/schemas/public/tables/a%2Fb%3F%23/ingest"
         )
         assert request.headers["content-type"] == "application/x-ndjson"
+        assert request.headers["x-scopedb-client"] == f"pyscopedb/{version('pyscopedb')}"
         assert gzip.decompress(request.content) == '{"name":"测试"}\n{"name":"next"}\n'.encode()
         return httpx.Response(200, json={"status": "committed", "num_rows_inserted": 2})
 

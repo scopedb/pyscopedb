@@ -8,6 +8,7 @@ import math
 import time
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Self
 from urllib.parse import quote
 from uuid import UUID
@@ -29,6 +30,13 @@ from ._table import AppendResult, encode_rows
 
 _TERMINAL = {"finished", "failed", "cancelled"}
 _ACTIVE = {"pending", "running"}
+
+
+def _sdk_version() -> str:
+    try:
+        return version("pyscopedb")
+    except PackageNotFoundError:
+        return "dev"
 
 
 def _positive(name: str, value: float) -> float:
@@ -74,7 +82,11 @@ class Client:
             raise ValueError("api_key must be nonempty and contain no newlines")
         self._endpoint = str(url).rstrip("/") + "/"
         self._timeout = _positive("timeout", timeout)
-        self._headers = {"Accept": "application/json", "User-Agent": "pyscopedb-python"}
+        self._headers = {
+            "Accept": "application/json",
+            "User-Agent": "pyscopedb-python",
+            "X-ScopeDB-Client": f"pyscopedb/{_sdk_version()}",
+        }
         if api_key is not None:
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._owns_http = http_client is None
