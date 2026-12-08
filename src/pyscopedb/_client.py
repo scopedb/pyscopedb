@@ -26,7 +26,7 @@ from ._errors import (
     WaitTimeoutError,
 )
 from ._result import ResultSet
-from ._table import AppendResult, encode_rows
+from ._table import AppendResult, TableStats, encode_rows
 
 _TERMINAL = {"finished", "failed", "cancelled"}
 _ACTIVE = {"pending", "running"}
@@ -172,7 +172,7 @@ class Client:
         return StatementHandle(self, str(UUID(str(statement_id))))
 
     def table(self, name: str, *, database: str = "scopedb", schema: str = "public") -> Table:
-        """Select an existing destination table for appends."""
+        """Select an existing table by name."""
         return Table(self, name, database=database, schema=schema)
 
     def _request(
@@ -322,7 +322,7 @@ class StatementHandle:
 
 
 class Table:
-    """An existing table accepting one bounded batch per append call."""
+    """An existing table selected by database, schema, and name."""
 
     def __init__(self, client: Client, name: str, *, database: str, schema: str) -> None:
         self._client = client
@@ -335,7 +335,6 @@ class Table:
                 _segment(schema),
                 "tables",
                 _segment(name),
-                "ingest",
             )
         )
 
@@ -347,7 +346,7 @@ class Table:
         """
         body, count = encode_rows(rows)
         payload = self._client._request(
-            "POST", self._path, body=body, content_type="application/x-ndjson"
+            "POST", self._path + "/ingest", body=body, content_type="application/x-ndjson"
         )
         if (
             not isinstance(payload, dict)
@@ -359,6 +358,24 @@ class Table:
                 "append response did not confirm all rows committed", outcome="unknown"
             )
         return AppendResult(count)
+
+    def stats(self) -> TableStats:
+        """Fetch the table's row count and byte sizes, treating null counts as zero."""
+        payload = self._client._request("GET", self._path + "/stats")
+        if not isinstance(payload, dict):
+            raise ProtocolError("expected an object for table stats")
+
+        def count(field: str) -> int:
+            if field not in payload:
+                raise ProtocolError(f"missing table stats field {field!r}")
+            value = payload[field]
+            if value is None:
+                return 0
+            if type(value) is not int or value < 0:
+                raise ProtocolError(f"expected a non-negative integer or null for {field!r}")
+            return value
+
+        return TableStats(count("num_rows"), count("compressed_bytes"), count("uncompressed_bytes"))
 
 
 def _api_error(response: httpx.Response, *, mutation: bool) -> APIError:

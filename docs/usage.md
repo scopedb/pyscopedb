@@ -2,7 +2,7 @@
 
 ## Scope
 
-The pre-alpha SDK provides synchronous queries, statement submission and observation, cancellation, and single-batch table appends through the ScopeDB HTTP API. `query()` buffers the complete result in memory. It does not provide asynchronous clients, background append streams, catalog management, DataFrame conversion, DB-API cursors, SQLAlchemy integration, or query parameter binding yet. ScopeQL statements are passed directly to the server; never interpolate untrusted input into a statement.
+The pre-alpha SDK provides synchronous queries, statement submission and observation, cancellation, single-batch table appends, and table statistics through the ScopeDB HTTP API. `query()` buffers the complete result in memory. It does not provide asynchronous clients, background append streams, catalog management, DataFrame conversion, DB-API cursors, SQLAlchemy integration, or query parameter binding yet. ScopeQL statements are passed directly to the server; never interpolate untrusted input into a statement.
 
 ## Client configuration
 
@@ -41,6 +41,15 @@ result = handle.wait()
 `client.table(name, database="scopedb", schema="public").append(rows)` accepts an iterable of JSON-compatible mappings with string keys and sends one NDJSON batch. The destination table must already exist. Resource names are encoded as URL segments. JSON serialization uses the standard library; encode datetime, bytes, Decimal, and other non-JSON types explicitly before appending. NaN and infinity are rejected during JSON encoding. The server validates column names and values against the destination schema.
 
 The complete batch is encoded before sending and is bounded to 8 MiB of uncompressed NDJSON and 200,000 rows, using conservative limits shared with the existing SDKs. Empty batches and oversized batches fail locally without sending a request. Large inputs must be partitioned by the caller. There is no background queue, automatic splitting, or automatic retry. A successful `AppendResult.num_rows_inserted` confirms that all rows in that request committed. Separate append calls are separate commits.
+
+## Table statistics
+
+```python
+stats = client.table("events").stats()
+print(stats.num_rows, stats.compressed_bytes, stats.uncompressed_bytes)
+```
+
+`stats()` returns a frozen `TableStats` with the row count and the compressed and uncompressed sizes in bytes. Each field is a non-negative integer. A field reported as `null` becomes zero. A missing field or invalid count raises `ProtocolError`.
 
 ## Errors and delivery
 

@@ -11,7 +11,7 @@ from ._errors import (
     WaitTimeoutError,
 )
 from ._result import Field, ResultSet, Value
-from ._table import AppendResult
+from ._table import AppendResult, TableStats
 
 __all__ = [
     "APIError",
@@ -25,6 +25,7 @@ __all__ = [
     "StatementFailed",
     "StatementHandle",
     "Table",
+    "TableStats",
     "TransportError",
     "Value",
     "WaitTimeoutError",
