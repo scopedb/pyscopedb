@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 Outcome = Literal["rejected", "unknown"]
-StatementTimeoutCause = Literal["queued", "running", "estimated", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -16,7 +15,6 @@ class StatementTimeoutDetails:
 
     timeout_seconds: float
     estimated_seconds: float | None
-    cause: StatementTimeoutCause
 
 
 @dataclass(frozen=True)
@@ -83,20 +81,9 @@ class ScopeDBError(Exception):
             estimated_seconds = _positive_seconds(self.details["estimated_seconds"])
             if estimated_seconds is None:
                 return None
-        raw_cause = self.details.get("cause")
-        cause: StatementTimeoutCause = "unknown"
-        if raw_cause == "queued":
-            cause = "queued"
-        elif raw_cause == "running":
-            cause = "running"
-        elif raw_cause == "estimated":
-            cause = "estimated"
-        elif raw_cause is None and estimated_seconds is not None:
-            cause = "estimated"
         return StatementTimeoutDetails(
             timeout_seconds=timeout_seconds,
             estimated_seconds=estimated_seconds,
-            cause=cause,
         )
 
     def diagnostic_annotations(self) -> list[DiagnosticAnnotation] | None:

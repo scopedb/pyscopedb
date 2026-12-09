@@ -804,7 +804,6 @@ def test_typed_error_views_retry_after_and_submit_status(make_client: Any) -> No
                     "details": {
                         "timeout_seconds": 30.0,
                         "estimated_seconds": 120.5,
-                        "cause": "estimated",
                     },
                 },
             ),
@@ -815,8 +814,8 @@ def test_typed_error_views_retry_after_and_submit_status(make_client: Any) -> No
                 "failed",
                 error={
                     "code": "statement_timeout",
-                    "message": "queued",
-                    "details": {"timeout_seconds": 10.0, "cause": "queued"},
+                    "message": "elapsed",
+                    "details": {"timeout_seconds": 10.0},
                 },
             ),
         ),
@@ -852,14 +851,14 @@ def test_typed_error_views_retry_after_and_submit_status(make_client: Any) -> No
     with pytest.raises(StatementFailed) as caught_est:
         client.query("SELECT 1")
     assert caught_est.value.statement_timeout() == StatementTimeoutDetails(
-        timeout_seconds=30.0, estimated_seconds=120.5, cause="estimated"
+        timeout_seconds=30.0, estimated_seconds=120.5
     )
     assert not caught_est.value.retryable
 
-    with pytest.raises(StatementFailed) as caught_q:
+    with pytest.raises(StatementFailed) as caught_elapsed:
         client.query("SELECT 1")
-    assert caught_q.value.statement_timeout() == StatementTimeoutDetails(
-        timeout_seconds=10.0, estimated_seconds=None, cause="queued"
+    assert caught_elapsed.value.statement_timeout() == StatementTimeoutDetails(
+        timeout_seconds=10.0, estimated_seconds=None
     )
 
     with pytest.raises(StatementFailed) as caught_bad:

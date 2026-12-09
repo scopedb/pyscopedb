@@ -13,7 +13,7 @@ All significant changes to the ScopeDB Python SDK are documented in this file.
 ### New features
 
 - Support chunked statement result sets (`delivery: "chunked"`), hydrating chunks sequentially in `refresh()` and `wait()` while keeping `snapshot()` as `None` after an immediate chunked submission until hydrated.
-- Add `retry_after`, conservative `retryable`, advisory `transient`, `operation`, and defensively validated optional error views `ScopeDBError.statement_timeout()` (`StatementTimeoutDetails`, `StatementTimeoutCause`) and `ScopeDBError.diagnostic_annotations()` (`DiagnosticAnnotation`).
+- Add `retry_after`, conservative `retryable`, advisory `transient`, `operation`, and defensively validated optional error views `ScopeDBError.statement_timeout()` (`StatementTimeoutDetails`) and `ScopeDBError.diagnostic_annotations()` (`DiagnosticAnnotation`).
 
 ### Improvements
 
