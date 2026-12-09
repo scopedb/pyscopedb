@@ -8,6 +8,8 @@ import math
 import time
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Self
 from urllib.parse import quote
@@ -143,10 +145,17 @@ class Client:
         """
         if wait_timeout is not None:
             _positive("wait_timeout", wait_timeout)
-        return self.submit(
+        handle = self.submit(
             scopeql,
             max_elapsed_seconds=max_elapsed_seconds,
-        ).wait(timeout=wait_timeout)
+        )
+        try:
+            return handle.wait(timeout=wait_timeout)
+        except ScopeDBError as exc:
+            # Repeating query() after submission would submit a second execution.
+            exc.retryable = False
+            exc.operation = "query"
+            raise
 
     def submit(
         self,
@@ -161,20 +170,34 @@ class Client:
         if max_elapsed_seconds is not None:
             body["timeout_seconds"] = _positive("max_elapsed_seconds", max_elapsed_seconds)
         try:
-            snapshot = self._request("POST", "statements", body=json.dumps(body).encode())
+            snapshot, status_code = self._request_with_status(
+                "POST", "statements", body=json.dumps(body).encode(), operation="submit"
+            )
             if not isinstance(snapshot, dict) or not isinstance(snapshot.get("statement_id"), str):
                 raise ValueError("missing statement_id")
+            state = snapshot.get("status")
+            expected_status = 202 if state in _ACTIVE else 200 if state in _TERMINAL else None
+            if expected_status is not None and status_code != expected_status:
+                raise ProtocolError(
+                    f"statement submission returned HTTP {status_code} for {state} statement",
+                    http_status=status_code,
+                    outcome="unknown",
+                    operation="submit",
+                )
             handle = self.statement_handle(snapshot["statement_id"])
             handle._remember(snapshot)
             return handle
         except ScopeDBError as exc:
             if isinstance(exc, ProtocolError):
                 exc.outcome = "unknown"
+            if exc.operation is None:
+                exc.operation = "submit"
             raise
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ProtocolError(
                 "invalid statement submission response",
                 outcome="unknown",
+                operation="submit",
             ) from exc
 
     def statement_handle(self, statement_id: str | UUID) -> StatementHandle:
@@ -196,7 +219,36 @@ class Client:
         content_type: str = "application/json",
         request_timeout: float | None = None,
         expected_status: int | None = None,
+        operation: str | None = None,
+        allow_408_rejection: bool = False,
+        mutation: bool | None = None,
     ) -> Any:
+        payload, _ = self._request_with_status(
+            method,
+            path,
+            body=body,
+            content_type=content_type,
+            request_timeout=request_timeout,
+            expected_status=expected_status,
+            operation=operation,
+            allow_408_rejection=allow_408_rejection,
+            mutation=mutation,
+        )
+        return payload
+
+    def _request_with_status(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        content_type: str = "application/json",
+        request_timeout: float | None = None,
+        expected_status: int | None = None,
+        operation: str | None = None,
+        allow_408_rejection: bool = False,
+        mutation: bool | None = None,
+    ) -> tuple[Any, int]:
         if self._closed:
             raise RuntimeError("client is closed")
         headers = dict(self._headers)
@@ -208,7 +260,7 @@ class Client:
                 }
             )
             body = gzip.compress(body, mtime=0)
-        mutation = method != "GET"
+        is_mutation = (method != "GET") if mutation is None else mutation
         try:
             response = self._http.request(
                 method,
@@ -220,25 +272,36 @@ class Client:
             )
         except httpx.RequestError as exc:
             raise TransportError(
-                "HTTP request failed", outcome="unknown" if mutation else None
+                "HTTP request failed",
+                outcome="unknown" if is_mutation else None,
+                retryable=not is_mutation,
+                transient=True,
+                operation=operation,
             ) from exc
         if not response.is_success:
-            raise _api_error(response, mutation=mutation)
+            raise _api_error(
+                response,
+                mutation=is_mutation,
+                operation=operation,
+                allow_408_rejection=allow_408_rejection,
+            )
         if expected_status is not None and response.status_code != expected_status:
             raise ProtocolError(
                 f"unexpected HTTP status {response.status_code}; expected {expected_status}",
                 http_status=response.status_code,
                 request_id=response.headers.get("x-request-id"),
-                outcome="unknown" if mutation else None,
+                outcome="unknown" if is_mutation else None,
+                operation=operation,
             )
         try:
-            return response.json()
+            return response.json(), response.status_code
         except ValueError as exc:
             raise ProtocolError(
                 "response is not valid JSON",
                 http_status=response.status_code,
                 request_id=response.headers.get("x-request-id"),
-                outcome="unknown" if mutation else None,
+                outcome="unknown" if is_mutation else None,
+                operation=operation,
             ) from exc
 
 
@@ -271,7 +334,7 @@ class StatementHandle:
 
         path = "statements/" + _segment(self.statement_id) + "/cancel"
         try:
-            payload = self._client._request("POST", path)
+            payload = self._client._request("POST", path, operation="cancel", mutation=False)
         except ScopeDBError as exc:
             exc.statement_id = self.statement_id
             raise
@@ -456,6 +519,8 @@ class Table:
             body=body,
             content_type="application/x-ndjson",
             expected_status=200,
+            operation="append",
+            allow_408_rejection=True,
         )
         if (
             not isinstance(payload, dict)
@@ -494,7 +559,32 @@ def _valid_http_error_code(code: str, status: int) -> bool:
     return expected is None or expected == status
 
 
-def _api_error(response: httpx.Response, *, mutation: bool) -> APIError:
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    text = value.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = math.nan
+    if math.isfinite(seconds) and seconds >= 0:
+        return seconds
+    try:
+        target = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=UTC)
+    return max(0.0, (target - datetime.now(UTC)).total_seconds())
+
+
+def _api_error(
+    response: httpx.Response,
+    *,
+    mutation: bool,
+    operation: str | None = None,
+    allow_408_rejection: bool = False,
+) -> APIError:
     try:
         envelope = response.json()
     except ValueError:
@@ -508,25 +598,32 @@ def _api_error(response: httpx.Response, *, mutation: bool) -> APIError:
     raw_message = payload.get("message")
     message = raw_message if isinstance(raw_message, str) else None
     details = payload.get("details")
+    status = response.status_code
     valid_modern = (
         isinstance(raw_error, dict)
         and message is not None
         and code is not None
-        and _valid_http_error_code(code, response.status_code)
+        and _valid_http_error_code(code, status)
     )
+    transient = status in {408, 429} or status >= 500
     outcome: Outcome | None = None
+    retryable = False
     if mutation:
-        # Only a validated modern 4xx response (except 408) proves the server rejected the mutation.
-        outcome = (
-            "rejected"
-            if valid_modern and 400 <= response.status_code < 500 and response.status_code != 408
-            else "unknown"
-        )
+        rejected_4xx = 400 <= status < 500 and (allow_408_rejection or status != 408)
+        outcome = "rejected" if valid_modern and rejected_4xx else "unknown"
+        retryable = valid_modern and status == 429
+    else:
+        valid_non_mutation = valid_modern or raw_error is None
+        retryable = valid_non_mutation and transient
     return APIError(
-        message if message is not None else f"HTTP {response.status_code}",
+        message if message is not None else f"HTTP {status}",
         code=code,
         details=details,
         request_id=envelope.get("request_id") or response.headers.get("x-request-id"),
-        http_status=response.status_code,
+        http_status=status,
         outcome=outcome,
+        retry_after=_parse_retry_after(response.headers.get("retry-after")),
+        retryable=retryable,
+        transient=transient,
+        operation=operation,
     )

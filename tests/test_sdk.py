@@ -12,9 +12,11 @@ from pyscopedb import (
     APIError,
     AppendResult,
     Client,
+    DiagnosticAnnotation,
     ProtocolError,
     StatementCancelled,
     StatementFailed,
+    StatementTimeoutDetails,
     TableStats,
     TransportError,
     WaitTimeoutError,
@@ -94,7 +96,7 @@ def test_query_uses_current_protocol_and_caches_terminal_response(make_client: A
                 "format": "json",
                 "timeout_seconds": 30,
             }
-            return httpx.Response(200, json=snapshot())
+            return httpx.Response(202, json=snapshot())
         assert request.url.path == f"/service/v1/statements/{STATEMENT_ID}"
         assert not request.url.query
         return httpx.Response(200, json=finished())
@@ -155,7 +157,9 @@ def test_chunked_delivery(make_client: Any, immediate: bool, empty: bool) -> Non
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, request.url.path))
         assert not request.url.query
-        return httpx.Response(200, json=replies.pop(0))
+        body = replies.pop(0)
+        status = 202 if request.method == "POST" and body.get("status") == "pending" else 200
+        return httpx.Response(status, json=body)
 
     handle = make_client(handler).submit("SELECT ready")
     assert calls == [("POST", base)]
@@ -290,7 +294,7 @@ def test_statement_ids_are_opaque(make_client: Any) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
-            return httpx.Response(200, json=snapshot(statement_id=signed_id))
+            return httpx.Response(202, json=snapshot(statement_id=signed_id))
         assert request.url.path == f"/service/v1/statements/{signed_id}"
         return httpx.Response(200, json=finished(statement_id=signed_id))
 
@@ -691,7 +695,7 @@ def test_ambiguous_success_response_does_not_confirm_append(
         (
             408,
             {"error": {"code": "request_timeout", "message": "slow"}},
-            "unknown",
+            "rejected",
             "request_timeout",
         ),
         (
@@ -786,6 +790,105 @@ def test_client_resource_ownership() -> None:
         assert not http.is_closed
         with pytest.raises(RuntimeError, match="closed"):
             client.query("SELECT 1")
+
+
+def test_typed_error_views_retry_after_and_submit_status(make_client: Any) -> None:
+    responses = [
+        httpx.Response(
+            200,
+            json=snapshot(
+                "failed",
+                error={
+                    "code": "statement_timeout",
+                    "message": "estimated",
+                    "details": {
+                        "timeout_seconds": 30.0,
+                        "estimated_seconds": 120.5,
+                        "cause": "estimated",
+                    },
+                },
+            ),
+        ),
+        httpx.Response(
+            200,
+            json=snapshot(
+                "failed",
+                error={
+                    "code": "statement_timeout",
+                    "message": "queued",
+                    "details": {"timeout_seconds": 10.0, "cause": "queued"},
+                },
+            ),
+        ),
+        httpx.Response(
+            200,
+            json=snapshot(
+                "failed",
+                error={
+                    "code": "bad_request",
+                    "message": "unknown column",
+                    "details": {"annotations": [{"start": 7, "end": 11, "message": "not found"}]},
+                },
+            ),
+        ),
+        httpx.Response(
+            429,
+            json={"error": {"code": "too_many_requests", "message": "busy"}},
+            headers={"retry-after": "2.5"},
+        ),
+        httpx.Response(
+            408,
+            json={"error": {"code": "request_timeout", "message": "slow body"}},
+        ),
+        httpx.Response(200, json=snapshot("pending")),
+        httpx.Response(202, json=snapshot("running")),
+        httpx.Response(
+            503,
+            json={"error": {"code": "service_unavailable", "message": "draining"}},
+        ),
+    ]
+    client = make_client(lambda _: responses.pop(0))
+
+    with pytest.raises(StatementFailed) as caught_est:
+        client.query("SELECT 1")
+    assert caught_est.value.statement_timeout() == StatementTimeoutDetails(
+        timeout_seconds=30.0, estimated_seconds=120.5, cause="estimated"
+    )
+    assert not caught_est.value.retryable
+
+    with pytest.raises(StatementFailed) as caught_q:
+        client.query("SELECT 1")
+    assert caught_q.value.statement_timeout() == StatementTimeoutDetails(
+        timeout_seconds=10.0, estimated_seconds=None, cause="queued"
+    )
+
+    with pytest.raises(StatementFailed) as caught_bad:
+        client.query("SELECT oops")
+    assert caught_bad.value.diagnostic_annotations() == [
+        DiagnosticAnnotation(start=7, end=11, message="not found")
+    ]
+
+    with pytest.raises(APIError) as caught_429:
+        client.table("events").append([{"id": 1}])
+    assert caught_429.value.outcome == "rejected"
+    assert caught_429.value.retryable is True
+    assert caught_429.value.retry_after == 2.5
+
+    with pytest.raises(APIError) as caught_submit_408:
+        client.submit("SELECT 1")
+    assert caught_submit_408.value.outcome == "unknown"
+    assert caught_submit_408.value.retryable is False
+
+    with pytest.raises(ProtocolError) as caught_status:
+        client.submit("SELECT 1")
+    assert caught_status.value.outcome == "unknown"
+
+    with pytest.raises(APIError) as caught_query_poll:
+        client.query("SELECT 1")
+    assert caught_query_poll.value.statement_id == STATEMENT_ID
+    assert caught_query_poll.value.retryable is False
+    assert caught_query_poll.value.transient is True
+    assert caught_query_poll.value.operation == "query"
 
 
 @pytest.mark.parametrize(
