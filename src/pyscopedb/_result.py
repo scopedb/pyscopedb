@@ -61,33 +61,69 @@ class ResultSet:
 
     @classmethod
     def _from_wire(cls, payload: Any) -> "ResultSet":
-        try:
-            if payload["format"] != "json":
-                raise ValueError("expected JSON result format")
-            fields = tuple(
-                Field(field["name"], field["data_type"]) for field in payload["metadata"]["fields"]
-            )
-            if any(not isinstance(f.name, str) or not isinstance(f.data_type, str) for f in fields):
-                raise ValueError("invalid field metadata")
-            raw_rows = payload["rows"]
-            count = payload["metadata"]["num_rows"]
-            if (
-                type(count) is not int
-                or count < 0
-                or not isinstance(raw_rows, list)
-                or count != len(raw_rows)
+        if not isinstance(payload, dict) or payload.get("delivery", "inline") != "inline":
+            raise ProtocolError("invalid statement result set")
+        fields, count = _validate_metadata(payload)
+        rows = cls._validate_chunk_rows(payload, num_fields=len(fields), expected_count=count)
+        return cls(fields, tuple(tuple(row) for row in rows))
+
+    @staticmethod
+    def _validate_chunked_manifest(payload: Any) -> tuple[int, list[int]]:
+        if not isinstance(payload, dict) or payload.get("delivery") != "chunked":
+            raise ProtocolError("invalid statement result set")
+        fields, count = _validate_metadata(payload)
+        chunks = payload.get("chunks")
+        if not isinstance(chunks, list):
+            raise ProtocolError("invalid statement result set")
+        counts = []
+        for chunk in chunks:
+            if not isinstance(chunk, dict) or any(
+                type(chunk.get(key)) is not int or chunk[key] < 0
+                for key in ("num_rows", "uncompressed_bytes")
             ):
-                raise ValueError("invalid result row count")
-            rows = []
-            for row in raw_rows:
-                if not isinstance(row, list) or len(row) != len(fields):
-                    raise ValueError("invalid result row width")
-                if any(cell is not None and not isinstance(cell, str) for cell in row):
-                    raise ValueError("invalid result cell")
-                rows.append(tuple(row))
-            return cls(fields, tuple(rows))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ProtocolError("invalid statement result set") from exc
+                raise ProtocolError("invalid statement result set")
+            counts.append(chunk["num_rows"])
+        if sum(counts) != count:
+            raise ProtocolError("invalid statement result set")
+        return len(fields), counts
+
+    @staticmethod
+    def _validate_chunk_rows(
+        payload: Any, *, num_fields: int, expected_count: int
+    ) -> list[list[str | None]]:
+        if not isinstance(payload, dict):
+            raise ProtocolError("invalid statement result set")
+        rows = payload.get("rows")
+        if not isinstance(rows, list) or len(rows) != expected_count:
+            raise ProtocolError("invalid statement result set")
+        for row in rows:
+            if (
+                not isinstance(row, list)
+                or len(row) != num_fields
+                or any(cell is not None and not isinstance(cell, str) for cell in row)
+            ):
+                raise ProtocolError("invalid statement result set")
+        return rows
+
+
+def _validate_metadata(payload: dict[str, Any]) -> tuple[tuple[Field, ...], int]:
+    metadata = payload.get("metadata")
+    if payload.get("format") != "json" or not isinstance(metadata, dict):
+        raise ProtocolError("invalid statement result set")
+    raw_fields = metadata.get("fields")
+    count = metadata.get("num_rows")
+    if not isinstance(raw_fields, list) or type(count) is not int or count < 0:
+        raise ProtocolError("invalid statement result set")
+    fields = []
+    for field in raw_fields:
+        if (
+            not isinstance(field, dict)
+            or not isinstance(field.get("name"), str)
+            or not isinstance(field.get("data_type"), str)
+        ):
+            raise ProtocolError("invalid statement result set")
+        fields.append(Field(field["name"], field["data_type"]))
+    return tuple(fields), count
 
 
 def _decode_cell(cell: str | None, data_type: str) -> Value:
