@@ -3,10 +3,12 @@
 from ._client import Client, StatementHandle, Table
 from ._errors import (
     APIError,
+    DiagnosticAnnotation,
     ProtocolError,
     ScopeDBError,
     StatementCancelled,
     StatementFailed,
+    StatementTimeoutDetails,
     TransportError,
     WaitTimeoutError,
 )
@@ -17,6 +19,7 @@ __all__ = [
     "APIError",
     "AppendResult",
     "Client",
+    "DiagnosticAnnotation",
     "Field",
     "ProtocolError",
     "ResultSet",
@@ -24,6 +27,7 @@ __all__ = [
     "StatementCancelled",
     "StatementFailed",
     "StatementHandle",
+    "StatementTimeoutDetails",
     "Table",
     "TableStats",
     "TransportError",
