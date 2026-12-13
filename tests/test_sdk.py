@@ -441,7 +441,7 @@ def test_local_wait_timeout_preserves_handle_and_does_not_cancel(
     monkeypatch.setattr("pyscopedb._client.time.sleep", sleep)
     handle = make_client(handler).statement_handle(STATEMENT_ID)
     with pytest.raises(WaitTimeoutError) as caught:
-        handle.wait(timeout=0.25, poll_interval=0.1)
+        handle.wait(timeout=0.25)
     assert caught.value.statement_id == STATEMENT_ID
     assert clock[0] == 100.25
     assert methods == ["GET", "GET", "GET"]
@@ -888,6 +888,38 @@ def test_typed_error_views_retry_after_and_submit_status(make_client: Any) -> No
     assert caught_query_poll.value.retryable is False
     assert caught_query_poll.value.transient is True
     assert caught_query_poll.value.operation == "query"
+
+
+def test_wait_skips_sleep_after_long_poll_and_sleeps_remainder_on_fast_reply(
+    make_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr("pyscopedb._client.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("pyscopedb._client.time.sleep", sleep)
+
+    poll_durations = iter([1.0, 0.02, 0.0, 0.0])
+    responses = iter(
+        [
+            httpx.Response(200, json=snapshot("running")),
+            httpx.Response(200, json=snapshot("running")),
+            httpx.Response(200, json=snapshot("running")),
+            httpx.Response(200, json=finished()),
+        ]
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        clock[0] += next(poll_durations)
+        return next(responses)
+
+    handle = make_client(handler).statement_handle(STATEMENT_ID)
+    assert handle.wait().to_values() == [[1]]
+    assert sleeps == [pytest.approx(0.08), pytest.approx(0.1)]
 
 
 @pytest.mark.parametrize(
