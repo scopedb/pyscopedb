@@ -32,6 +32,7 @@ from ._table import AppendResult, TableStats, encode_rows
 
 _TERMINAL = {"finished", "failed", "cancelled"}
 _ACTIVE = {"pending", "running"}
+_MIN_POLL_INTERVAL = 0.1
 _HTTP_ERROR_STATUS = {
     "bad_request": 400,
     "unauthorized": 401,
@@ -450,13 +451,12 @@ class StatementHandle:
             ) from exc
         self._snapshot = deepcopy(snapshot)
 
-    def wait(self, *, timeout: float | None = None, poll_interval: float = 0.1) -> ResultSet:
+    def wait(self, *, timeout: float | None = None) -> ResultSet:
         """Poll for a result; timeout only stops local waiting, preserving the handle.
 
         HTTP inactivity is capped by the remaining wait budget. This is not a
         hard wall-clock deadline for a response that continuously sends data.
         """
-        _positive("poll_interval", poll_interval)
         deadline = None if timeout is None else time.monotonic() + _positive("timeout", timeout)
         if (
             self._pending_chunked is None
@@ -466,6 +466,7 @@ class StatementHandle:
         ):
             raise StatementCancelled("statement was cancelled", statement_id=self.statement_id)
         while True:
+            poll_started = time.monotonic()
             try:
                 snapshot = self._observe(deadline=deadline)
             except TransportError as exc:
@@ -485,8 +486,13 @@ class StatementHandle:
                 )
             if status == "cancelled":
                 raise StatementCancelled("statement was cancelled", statement_id=self.statement_id)
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            time.sleep(poll_interval if remaining is None else min(poll_interval, remaining))
+            now = time.monotonic()
+            delay = _MIN_POLL_INTERVAL - max(0.0, now - poll_started)
+            if delay > 0.0:
+                remaining = None if deadline is None else max(0.0, deadline - now)
+                sleep_for = delay if remaining is None else min(delay, remaining)
+                if sleep_for > 0.0:
+                    time.sleep(sleep_for)
 
 
 class Table:
