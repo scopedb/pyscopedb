@@ -2,7 +2,7 @@
 
 ## Scope
 
-The pre-alpha SDK provides synchronous queries, statement submission and observation, cancellation, single-batch table appends, and table statistics through the ScopeDB HTTP API. `query()` buffers the complete result in memory. It does not provide asynchronous clients, background append streams, catalog management, DataFrame conversion, DB-API cursors, SQLAlchemy integration, or query parameter binding yet. ScopeQL statements are passed directly to the server; never interpolate untrusted input into a statement.
+The SDK provides synchronous queries, statement submission and observation, cancellation, single-batch table appends, and table statistics through the ScopeDB HTTP API. `query()` buffers the complete result in memory. It does not provide asynchronous clients, background append streams, catalog management, DataFrame conversion, DB-API cursors, SQLAlchemy integration, or query parameter binding yet. ScopeQL statements are passed directly to the server; never interpolate untrusted input into a statement.
 
 ## Client configuration
 

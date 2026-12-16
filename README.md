@@ -1,13 +1,17 @@
 # ScopeDB SDK for Python
 
-Query [ScopeDB](https://www.scopedb.io) and append rows from Python 3.11+ applications. This is a pre-alpha SDK; its public API may change before the first stable release.
+Query [ScopeDB](https://www.scopedb.io) and append rows from Python 3.11+ applications. This is an early release; its public API may change before `1.0.0`.
 
 ## Install
 
-The package has not been published to PyPI. Install from a checkout with repository access:
+```sh
+pip install pyscopedb
+```
+
+Or with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-python -m pip install .
+uv add pyscopedb
 ```
 
 ## Query
