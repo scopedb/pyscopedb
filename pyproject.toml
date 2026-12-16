@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyscopedb"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "ScopeDB SDK for Python"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,9 +13,13 @@ license-files = ["LICENSE"]
 authors = [{ name = "ScopeDB, Inc." }]
 dependencies = ["httpx>=0.28,<1"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
 
