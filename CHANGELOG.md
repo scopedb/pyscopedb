@@ -4,6 +4,8 @@ All significant changes to the ScopeDB Python SDK are documented in this file.
 
 ## Unreleased
 
+## v0.2.0 (2027-01-02)
+
 ### New features
 
 - Add Catalog reads, previews, and conditional changes for the catalog, databases, schemas, tables, and views.
