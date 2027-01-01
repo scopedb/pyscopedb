@@ -17,6 +17,7 @@ from uuid import UUID
 
 import httpx
 
+from ._catalog import Catalog, CatalogResource
 from ._errors import (
     APIError,
     Outcome,
@@ -42,6 +43,7 @@ _HTTP_ERROR_STATUS = {
     "request_timeout": 408,
     "conflict": 409,
     "precondition_failed": 412,
+    "payload_too_large": 413,
     "too_many_requests": 429,
     "internal_server_error": 500,
     "service_unavailable": 503,
@@ -49,7 +51,6 @@ _HTTP_ERROR_STATUS = {
 _LEGACY_HTTP_ERROR_CODES = {
     "statement_timeout",
     "invalid_request",
-    "payload_too_large",
     "timeout",
     "unavailable",
     "internal_error",
@@ -67,12 +68,6 @@ def _positive(name: str, value: float) -> float:
     if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
     return value
-
-
-def _segment(value: str) -> str:
-    if not value or value in {".", ".."}:
-        raise ValueError("resource names must not be empty or dot segments")
-    return quote(value, safe="")
 
 
 class Client:
@@ -171,9 +166,10 @@ class Client:
         if max_elapsed_seconds is not None:
             body["timeout_seconds"] = _positive("max_elapsed_seconds", max_elapsed_seconds)
         try:
-            snapshot, status_code = self._request_with_status(
+            snapshot, response = self._request_with_response(
                 "POST", "statements", body=json.dumps(body).encode(), operation="submit"
             )
+            status_code = response.status_code
             if not isinstance(snapshot, dict) or not isinstance(snapshot.get("statement_id"), str):
                 raise ValueError("missing statement_id")
             state = snapshot.get("status")
@@ -204,12 +200,24 @@ class Client:
     def statement_handle(self, statement_id: str | UUID) -> StatementHandle:
         """Resume observation of an existing statement without submitting it again."""
         value = str(statement_id)
-        _segment(value)
+        self._resource_path(value)
         return StatementHandle(self, value)
 
+    def catalog(self) -> Catalog:
+        return Catalog(self)
+
     def table(self, name: str, *, database: str = "scopedb", schema: str = "public") -> Table:
-        """Select an existing table by name."""
+        """Select a table by name."""
         return Table(self, name, database=database, schema=schema)
+
+    @staticmethod
+    def _resource_path(*parts: str) -> str:
+        segments = []
+        for part in parts:
+            if not part or part in {".", ".."}:
+                raise ValueError("resource names must not be empty or dot segments")
+            segments.append(quote(part, safe=""))
+        return "/".join(segments)
 
     def _request(
         self,
@@ -224,7 +232,7 @@ class Client:
         allow_408_rejection: bool = False,
         mutation: bool | None = None,
     ) -> Any:
-        payload, _ = self._request_with_status(
+        payload, _ = self._request_with_response(
             method,
             path,
             body=body,
@@ -237,7 +245,7 @@ class Client:
         )
         return payload
 
-    def _request_with_status(
+    def _request_with_response(
         self,
         method: str,
         path: str,
@@ -249,18 +257,19 @@ class Client:
         operation: str | None = None,
         allow_408_rejection: bool = False,
         mutation: bool | None = None,
-    ) -> tuple[Any, int]:
+        if_match: str | None = None,
+        compress: bool = True,
+    ) -> tuple[Any, httpx.Response]:
         if self._closed:
             raise RuntimeError("client is closed")
         headers = dict(self._headers)
+        if if_match is not None:
+            headers["If-Match"] = if_match
         if body is not None:
-            headers.update(
-                {
-                    "Content-Type": content_type,
-                    "Content-Encoding": "gzip",
-                }
-            )
-            body = gzip.compress(body, mtime=0)
+            headers["Content-Type"] = content_type
+            if compress:
+                headers["Content-Encoding"] = "gzip"
+                body = gzip.compress(body, mtime=0)
         is_mutation = (method != "GET") if mutation is None else mutation
         try:
             response = self._http.request(
@@ -295,7 +304,7 @@ class Client:
                 operation=operation,
             )
         try:
-            return response.json(), response.status_code
+            return response.json(), response
         except ValueError as exc:
             raise ProtocolError(
                 "response is not valid JSON",
@@ -333,7 +342,7 @@ class StatementHandle:
         if self._cancel_result is not None:
             return deepcopy(self._cancel_result)
 
-        path = "statements/" + _segment(self.statement_id) + "/cancel"
+        path = self._client._resource_path("statements", self.statement_id, "cancel")
         try:
             payload = self._client._request("POST", path, operation="cancel", mutation=False)
         except ScopeDBError as exc:
@@ -373,7 +382,7 @@ class StatementHandle:
     ) -> dict[str, Any]:
         if self._snapshot is not None and self._snapshot["status"] in _TERMINAL:
             return deepcopy(self._snapshot)
-        path = "statements/" + _segment(self.statement_id)
+        path = self._client._resource_path("statements", self.statement_id)
         try:
             if self._pending_chunked is None:
                 snapshot = self._client._request(
@@ -496,21 +505,14 @@ class StatementHandle:
 
 
 class Table:
-    """An existing table selected by database, schema, and name."""
+    """A table selected by database, schema, and name."""
 
     def __init__(self, client: Client, name: str, *, database: str, schema: str) -> None:
         self._client = client
-        self._path = "/".join(
-            (
-                "catalog",
-                "databases",
-                _segment(database),
-                "schemas",
-                _segment(schema),
-                "tables",
-                _segment(name),
-            )
-        )
+        self._catalog = client.catalog().table(database, schema, name)
+
+    def catalog(self) -> CatalogResource:
+        return self._catalog
 
     def append(self, rows: Iterable[Mapping[str, Any]]) -> AppendResult:
         """Encode JSON-compatible objects and wait for a confirmed commit.
@@ -521,7 +523,7 @@ class Table:
         body, count = encode_rows(rows)
         payload = self._client._request(
             "POST",
-            self._path + "/ingest",
+            self._catalog._path + "/ingest",
             body=body,
             content_type="application/x-ndjson",
             expected_status=200,
@@ -541,7 +543,9 @@ class Table:
 
     def stats(self) -> TableStats:
         """Fetch the table's row count and byte sizes, treating null counts as zero."""
-        payload = self._client._request("GET", self._path + "/stats")
+        payload = self._client._request(
+            "GET", self._catalog._path + "/stats", operation="catalog.stats"
+        )
         if not isinstance(payload, dict):
             raise ProtocolError("expected an object for table stats")
 
@@ -613,10 +617,13 @@ def _api_error(
     )
     transient = status in {408, 429} or status >= 500
     outcome: Outcome | None = None
-    retryable = False
     if mutation:
         rejected_4xx = 400 <= status < 500 and (allow_408_rejection or status != 408)
         outcome = "rejected" if valid_modern and rejected_4xx else "unknown"
+    if operation is not None and operation.startswith("catalog."):
+        transient = valid_modern and 400 <= status < 600 and transient
+        retryable = transient and outcome != "unknown"
+    elif mutation:
         retryable = valid_modern and status == 429
     else:
         valid_non_mutation = valid_modern or raw_error is None
