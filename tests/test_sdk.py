@@ -603,12 +603,14 @@ def test_invalid_table_stats(make_client: Any, payload: Any) -> None:
         table.stats()
 
 
-@pytest.mark.parametrize("status", [403, 404])
-def test_table_stats_http_error(make_client: Any, status: int) -> None:
-    table = make_client(lambda _: httpx.Response(status)).table("events")
+@pytest.mark.parametrize("status,code", [(403, "forbidden"), (404, "not_found")])
+def test_table_stats_http_error(make_client: Any, status: int, code: str) -> None:
+    payload = {"error": {"code": code, "message": "table unavailable"}}
+    table = make_client(lambda _: httpx.Response(status, json=payload)).table("events")
     with pytest.raises(APIError) as caught:
         table.stats()
     assert caught.value.http_status == status
+    assert caught.value.code == code
     assert caught.value.outcome is None
 
 
