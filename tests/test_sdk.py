@@ -208,7 +208,9 @@ def test_chunk_failure_preserves_manifest_for_retry(
         if not retry:
             assert request.extensions["timeout"]["read"] == 2
             if failure == "http_503":
-                return httpx.Response(503)
+                return httpx.Response(
+                    503, json={"error": {"code": "service_unavailable", "message": "busy"}}
+                )
             clock[0] += 3
             if failure == "read_timeout":
                 raise httpx.ReadTimeout("read timed out", request=request)
@@ -454,7 +456,7 @@ def test_failed_observation_preserves_cache_and_can_be_resumed(make_client: Any)
     replies = iter(
         [
             httpx.Response(200, json=snapshot("running")),
-            httpx.Response(503),
+            httpx.Response(503, json={"error": {"code": "service_unavailable", "message": "busy"}}),
             httpx.Response(200, json=finished()),
         ]
     )
@@ -1052,16 +1054,25 @@ def test_catalog_selectors_and_version_conflict(make_client: Any) -> None:
         (502, {"message": "gateway failure"}, False, False),
     ],
 )
-def test_catalog_retry_safety(
+def test_http_retry_safety(
     make_client: Any, status: int, payload: dict[str, Any], can_read: bool, can_write: bool
 ) -> None:
-    catalog = make_client(lambda _: httpx.Response(status, json=payload)).catalog()
+    client = make_client(lambda _: httpx.Response(status, json=payload))
+    handle = client.statement_handle(STATEMENT_ID)
+    catalog = client.catalog()
+    with pytest.raises(APIError) as refresh:
+        handle.refresh()
+    with pytest.raises(APIError) as cancel:
+        handle.cancel()
     with pytest.raises(APIError) as read:
         catalog.get()
     with pytest.raises(APIError) as preview:
         catalog.apply({}, dry_run=True)
     with pytest.raises(APIError) as write:
         catalog.apply({})
+    assert refresh.value.retryable is can_read
+    assert refresh.value.transient is can_read
+    assert cancel.value.retryable is can_read
     assert read.value.retryable is can_read
     assert preview.value.retryable is can_read
     assert preview.value.outcome is None

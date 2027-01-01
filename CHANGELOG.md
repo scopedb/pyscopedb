@@ -11,6 +11,7 @@ All significant changes to the ScopeDB Python SDK are documented in this file.
 ### Bug fixes
 
 - Classify `413 payload_too_large` as a rejected write. Reduce the request size before retrying.
+- Mark statement reads and cancellation as non-retryable when the HTTP error response is malformed.
 
 ## v0.1.0 (2026-12-16)
 

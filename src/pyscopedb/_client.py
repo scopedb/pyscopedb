@@ -609,25 +609,17 @@ def _api_error(
     message = raw_message if isinstance(raw_message, str) else None
     details = payload.get("details")
     status = response.status_code
-    valid_modern = (
-        isinstance(raw_error, dict)
+    valid = (
+        400 <= status < 600
         and message is not None
         and code is not None
         and _valid_http_error_code(code, status)
     )
-    transient = status in {408, 429} or status >= 500
+    transient = valid and (status in {408, 429} or status >= 500)
     outcome: Outcome | None = None
     if mutation:
-        rejected_4xx = 400 <= status < 500 and (allow_408_rejection or status != 408)
-        outcome = "rejected" if valid_modern and rejected_4xx else "unknown"
-    if operation is not None and operation.startswith("catalog."):
-        transient = valid_modern and 400 <= status < 600 and transient
-        retryable = transient and outcome != "unknown"
-    elif mutation:
-        retryable = valid_modern and status == 429
-    else:
-        valid_non_mutation = valid_modern or raw_error is None
-        retryable = valid_non_mutation and transient
+        rejected = valid and status < 500 and (allow_408_rejection or status != 408)
+        outcome = "rejected" if rejected else "unknown"
     return APIError(
         message if message is not None else f"HTTP {status}",
         code=code,
@@ -636,7 +628,7 @@ def _api_error(
         http_status=status,
         outcome=outcome,
         retry_after=_parse_retry_after(response.headers.get("retry-after")),
-        retryable=retryable,
+        retryable=transient and (not mutation or status == 429),
         transient=transient,
         operation=operation,
     )
