@@ -2,7 +2,7 @@
 
 ## Scope
 
-The SDK provides synchronous queries, statement submission and observation, cancellation, single-batch table appends, and table statistics through the ScopeDB HTTP API. `query()` buffers the complete result in memory. It does not provide asynchronous clients, background append streams, catalog management, DataFrame conversion, DB-API cursors, SQLAlchemy integration, or query parameter binding yet. ScopeQL statements are passed directly to the server; never interpolate untrusted input into a statement.
+The SDK provides synchronous queries, statement submission and observation, cancellation, catalog management, single-batch table appends, and table statistics through the ScopeDB HTTP API. `query()` buffers the complete result in memory. It does not provide asynchronous clients, background append streams, DataFrame conversion, DB-API cursors, SQLAlchemy integration, or query parameter binding yet. ScopeQL statements are passed directly to the server; never interpolate untrusted input into a statement.
 
 ## Client configuration
 
@@ -10,7 +10,7 @@ The SDK provides synchronous queries, statement submission and observation, canc
 
 The HTTP timeout is an inactivity timeout for each HTTP operation, as defined by HTTPX. It is not a total query deadline. Redirects are not followed. Reuse a client across calls and close it with a `with` block or `close()`. Closing an SDK client closes only connections it created. For custom TLS, proxies, transport hooks, or pool configuration, pass an `httpx.Client`; the caller remains responsible for closing it. The SDK applies its timeout, authentication when supplied, and protocol headers to each request.
 
-Requests with bodies use gzip compression. The core runtime dependency is HTTPX; no native extension, Pandas, Arrow, or validation framework is required. SDK requests are issued once; a caller-supplied HTTP transport must also avoid retrying mutations without an explicit delivery policy.
+Statement submission and table appends use gzip compression. Catalog requests use plain JSON. The core runtime dependency is HTTPX; no native extension, Pandas, Arrow, or validation framework is required. SDK requests are issued once; a caller-supplied HTTP transport must also avoid retrying mutations without an explicit delivery policy.
 
 ## Results
 
@@ -36,6 +36,28 @@ result = handle.wait()
 
 `wait(timeout=None)` polls until completion. A finite timeout caps sleeps and each HTTP inactivity timeout by the remaining budget. A continuously streaming response can exceed this budget, so it is not a hard wall-clock deadline. `WaitTimeoutError.statement_id` identifies the execution that may still be running. A local timeout or interruption does not cancel the server statement; call `handle.cancel()` explicitly when cancellation is desired. Cancellation returns `{"statement_id": ..., "status": ...}`, where `status` is `"cancelled"`, `"finished"`, or `"failed"`, without fetching full results; call `wait()` or `refresh()` to observe full terminal results or error details when needed. When a finished statement uses chunked result delivery, `submit()` stores the validated chunk manifest without downloading chunks (`snapshot()` stays `None` until hydrated, and `cancel()` returns `finished` without an HTTP request), while `refresh()` and `wait()` fetch chunks sequentially under the remaining wait timeout and preserve the manifest on failure so retrying does not re-poll the statement. Terminal observations are cached, including complete results. Handles are intended for sequential use.
 
+## Catalog
+
+Use `client.catalog()` for the whole catalog or select a database, schema, table, or view with its `database()`, `schema()`, `table()`, or `view()` method. For a table, `client.table("events").catalog()` selects the same resource as `client.catalog().table("scopedb", "public", "events")`.
+
+`apply()` replaces the entire selected definition, including its children. Omitting a collection clears it. Start from the current definition when editing a single field so columns, indexes, and unknown fields survive the change.
+
+```python
+table = client.table("events").catalog()
+snapshot = table.get()
+definition = {**snapshot.definition, "comment": "Application events"}
+preview = table.apply(definition, dry_run=True, expected_version=snapshot.version)
+if not preview.destructive:
+    result = table.apply(definition, expected_version=snapshot.version)
+    print(result.version)
+```
+
+Pass the quoted `version` from `get()` unchanged as `expected_version`. The server checks it against the current catalog version when applying the change. On `412 precondition_failed`, read the definition again and revise the edit. Omitting `expected_version` skips this check.
+
+A dry run returns `before`, `after`, `destructive`, and the base `version` without committing. Review the preview before authorizing destructive changes with `allow_destructive=True`. Named resources also support `delete()` with the same options.
+
+Reads and previews leave `error.outcome` unset. If a Catalog write times out, including HTTP 408, or returns `outcome="unknown"`, read the current definition before deciding whether to try again. A valid HTTP 429 confirms rejection. Check `error.retryable` and respect `error.retry_after` before retrying.
+
 ## Appends
 
 `client.table(name, database="scopedb", schema="public").append(rows)` accepts an iterable of JSON-compatible mappings with string keys and sends one NDJSON batch. The destination table must already exist. Resource names are encoded as URL segments. JSON serialization uses the standard library; encode datetime, bytes, Decimal, and other non-JSON types explicitly before appending. NaN and infinity are rejected during JSON encoding. The server validates column names and values against the destination schema.
@@ -53,6 +75,8 @@ print(stats.num_rows, stats.compressed_bytes, stats.uncompressed_bytes)
 
 ## Errors and delivery
 
-Catch `ScopeDBError` for SDK failures. `APIError` preserves the server `code`, `details`, `http_status`, `request_id`, `retry_after`, `retryable`, and advisory `transient` classification from ScopeDB's modern `{"error": {...}}` HTTP error envelope. `StatementFailed` preserves structured execution details, the statement ID, and optional typed views (`statement_timeout()` and `diagnostic_annotations()`). `StatementCancelled` reports a cancelled terminal state. `TransportError` reports HTTP transport failures, and `ProtocolError` reports invalid responses. Local input errors use `ValueError` or the standard JSON serializer's `TypeError`.
+Catch `ScopeDBError` for SDK failures. `APIError` preserves the server error `code`, `details`, `http_status`, `request_id`, and `retry_after`. The SDK computes `retryable` and the advisory `transient` flag. `StatementFailed` preserves structured execution details, the statement ID, and optional typed views (`statement_timeout()` and `diagnostic_annotations()`). `StatementCancelled` reports a cancelled terminal state. `TransportError` reports HTTP transport failures, and `ProtocolError` reports invalid responses. Local input errors use `ValueError` or the standard JSON serializer's `TypeError`.
 
-For mutations, `outcome="unknown"` means the SDK cannot prove rejection or commit. Network failures, timeouts, HTTP `5xx`, legacy unwrapped error payloads, inconsistent status/code pairs, and malformed success responses must not be blindly replayed: a write or mutating ScopeQL statement might already have run. `outcome="rejected"` records a validated modern `4xx` rejection (including `429 too_many_requests`, and origin `408 request_timeout` on `Table.append()`; `408` on `submit()` remains `outcome="unknown"`). `error.retryable` is `True` only when repeating the exact public call is safe and useful (for example, validated `429` before submission or on `Table.append()`, and transient reads/polling/cancel). Because `Table.append()` consumes its input iterable before sending, callers retrying a `429` must pass reproducible rows rather than an exhausted generator. No error implies that replaying an arbitrary ScopeQL statement is safe. Store the statement ID when available and inspect the existing execution before considering resubmission. Unknown error codes are preserved.
+`outcome="unknown"` means a write or mutating statement might already have run. A network failure, HTTP 5xx, an invalid error response, or a malformed acknowledgment cannot prove rejection. A valid HTTP 4xx generally reports `outcome="rejected"`. HTTP 408 confirms rejection for `Table.append()` but leaves the outcome unknown for `submit()` and Catalog writes.
+
+`error.retryable` indicates whether repeating the same public call is safe and useful. For HTTP failures, the SDK requires a structured error with a code and message. Known codes must match their HTTP status. Unknown codes are preserved. A valid HTTP 429 permits retrying a rejected write. Recreate any consumed row iterator before retrying `Table.append()`. If a query fails after submission, use its statement ID to resume observation instead of submitting the statement again.

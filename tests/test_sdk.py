@@ -11,6 +11,8 @@ import pytest
 from pyscopedb import (
     APIError,
     AppendResult,
+    CatalogResult,
+    CatalogSnapshot,
     Client,
     DiagnosticAnnotation,
     ProtocolError,
@@ -206,7 +208,9 @@ def test_chunk_failure_preserves_manifest_for_retry(
         if not retry:
             assert request.extensions["timeout"]["read"] == 2
             if failure == "http_503":
-                return httpx.Response(503)
+                return httpx.Response(
+                    503, json={"error": {"code": "service_unavailable", "message": "busy"}}
+                )
             clock[0] += 3
             if failure == "read_timeout":
                 raise httpx.ReadTimeout("read timed out", request=request)
@@ -452,7 +456,7 @@ def test_failed_observation_preserves_cache_and_can_be_resumed(make_client: Any)
     replies = iter(
         [
             httpx.Response(200, json=snapshot("running")),
-            httpx.Response(503),
+            httpx.Response(503, json={"error": {"code": "service_unavailable", "message": "busy"}}),
             httpx.Response(200, json=finished()),
         ]
     )
@@ -599,12 +603,14 @@ def test_invalid_table_stats(make_client: Any, payload: Any) -> None:
         table.stats()
 
 
-@pytest.mark.parametrize("status", [403, 404])
-def test_table_stats_http_error(make_client: Any, status: int) -> None:
-    table = make_client(lambda _: httpx.Response(status)).table("events")
+@pytest.mark.parametrize("status,code", [(403, "forbidden"), (404, "not_found")])
+def test_table_stats_http_error(make_client: Any, status: int, code: str) -> None:
+    payload = {"error": {"code": code, "message": "table unavailable"}}
+    table = make_client(lambda _: httpx.Response(status, json=payload)).table("events")
     with pytest.raises(APIError) as caught:
         table.stats()
     assert caught.value.http_status == status
+    assert caught.value.code == code
     assert caught.value.outcome is None
 
 
@@ -687,6 +693,24 @@ def test_ambiguous_success_response_does_not_confirm_append(
         ),
         (403, {"error": {"code": "forbidden", "message": "denied"}}, "rejected", "forbidden"),
         (
+            413,
+            {
+                "error": {
+                    "code": "payload_too_large",
+                    "message": "request body exceeds maximum allowed size",
+                    "details": {"status": "rejected", "dimension": "bytes"},
+                }
+            },
+            "rejected",
+            "payload_too_large",
+        ),
+        (
+            429,
+            {"error": {"code": "payload_too_large", "message": "mismatched"}},
+            "unknown",
+            "payload_too_large",
+        ),
+        (
             429,
             {"error": {"code": "too_many_requests", "message": "busy"}},
             "rejected",
@@ -734,6 +758,7 @@ def test_api_error_classifies_modern_and_legacy_envelopes(
         client.table("events").append([{"id": "bad"}])
     assert caught.value.outcome == expected_outcome
     assert caught.value.code == expected_code
+    assert caught.value.retryable is (expected_outcome == "rejected" and status == 429)
     assert caught.value.http_status == status
     assert caught.value.request_id == "body-id"
 
@@ -942,3 +967,137 @@ def test_dot_resource_names_are_rejected(make_client: Any, name: str) -> None:
     client = make_client(lambda _: httpx.Response(200))
     with pytest.raises(ValueError):
         client.table(name)
+
+
+def test_catalog_conditional_edits_preserve_unknown_fields(make_client: Any) -> None:
+    original = {
+        "name": "audit/logs",
+        "columns": [{"name": "id", "data_type": "int", "future_option": True}],
+    }
+    edited = {**original, "comment": "audit"}
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        path = b"/service/v1/catalog/databases/a%2Fb/schemas/x%20%3F/tables/audit%2Flogs"
+        assert request.url.raw_path.split(b"?")[0] == path
+        assert "content-encoding" not in request.headers
+        if request.method == "GET":
+            return httpx.Response(200, json=original, headers={"etag": '"v7"'})
+        if request.method == "PUT":
+            assert request.headers["if-match"] == '"v7"'
+            assert json.loads(request.content) == edited
+            assert dict(request.url.params) == ({"dry_run": "true"} if len(calls) == 2 else {})
+            result = {"before": original, "after": edited, "destructive": False}
+            version = '"v7"' if len(calls) == 2 else '"v8"'
+            return httpx.Response(200, json=result, headers={"etag": version})
+        assert request.method == "DELETE" and not request.content
+        assert request.headers["if-match"] == '"v8"'
+        assert dict(request.url.params) == {"allow_destructive": "true"}
+        deleted = {"before": edited, "after": None, "destructive": True}
+        return httpx.Response(200, json=deleted, headers={"etag": '"v9"'})
+
+    client = make_client(handler)
+    resource = client.table("audit/logs", database="a/b", schema="x ?").catalog()
+    snapshot = resource.get()
+    assert snapshot == CatalogSnapshot(original, '"v7"')
+    snapshot.definition["comment"] = "audit"
+    plan = resource.apply(snapshot.definition, dry_run=True, expected_version=snapshot.version)
+    assert plan == CatalogResult(original, edited, False, '"v7"')
+    resource = client.catalog().table("a/b", "x ?", "audit/logs")
+    result = resource.apply(snapshot.definition, expected_version=plan.version)
+    assert result == CatalogResult(original, edited, False, '"v8"')
+    deleted = resource.delete(allow_destructive=True, expected_version=result.version)
+    assert deleted == CatalogResult(edited, None, True, '"v9"')
+    assert calls == ["GET", "PUT", "PUT", "DELETE"]
+
+
+def test_catalog_selectors_and_version_conflict(make_client: Any) -> None:
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path.removeprefix("/service/v1/"))
+        if request.method == "GET":
+            return httpx.Response(200, json={"databases": []}, headers={"etag": '"5"'})
+        assert request.method == "PUT"
+        assert request.headers["if-match"] == '"5"'
+        error = {"code": "precondition_failed", "message": "stale version"}
+        return httpx.Response(412, json={"error": error}, headers={"x-request-id": "request-1"})
+
+    catalog = make_client(handler).catalog()
+    version = catalog.get().version
+    for resource, definition in [
+        (catalog, {"databases": []}),
+        (catalog.database("db"), {"name": "db"}),
+        (catalog.schema("db", "app"), {"name": "app"}),
+        (catalog.view("db", "app", "v"), {"name": "v", "statement": "select 42"}),
+    ]:
+        with pytest.raises(APIError) as caught:
+            resource.apply(definition, expected_version=version)
+        assert caught.value.outcome == "rejected"
+        assert caught.value.request_id == "request-1"
+        assert not caught.value.retryable
+    assert paths == [
+        "catalog",
+        "catalog",
+        "catalog/databases/db",
+        "catalog/databases/db/schemas/app",
+        "catalog/databases/db/schemas/app/views/v",
+    ]
+
+
+@pytest.mark.parametrize(
+    "status,payload,can_read,can_write",
+    [
+        (429, {"error": {"code": "too_many_requests", "message": "busy"}}, True, True),
+        (408, {"error": {"code": "request_timeout", "message": "timeout"}}, True, False),
+        (503, {"error": {"code": "service_unavailable", "message": "busy"}}, True, False),
+        (503, {"error": {"code": "bad_request", "message": "mismatch"}}, False, False),
+        (502, {"message": "gateway failure"}, False, False),
+    ],
+)
+def test_http_retry_safety(
+    make_client: Any, status: int, payload: dict[str, Any], can_read: bool, can_write: bool
+) -> None:
+    client = make_client(lambda _: httpx.Response(status, json=payload))
+    handle = client.statement_handle(STATEMENT_ID)
+    catalog = client.catalog()
+    with pytest.raises(APIError) as refresh:
+        handle.refresh()
+    with pytest.raises(APIError) as cancel:
+        handle.cancel()
+    with pytest.raises(APIError) as read:
+        catalog.get()
+    with pytest.raises(APIError) as preview:
+        catalog.apply({}, dry_run=True)
+    with pytest.raises(APIError) as write:
+        catalog.apply({})
+    assert refresh.value.retryable is can_read
+    assert refresh.value.transient is can_read
+    assert cancel.value.retryable is can_read
+    assert read.value.retryable is can_read
+    assert preview.value.retryable is can_read
+    assert preview.value.outcome is None
+    assert write.value.retryable is can_write
+    assert write.value.outcome == ("rejected" if status == 429 else "unknown")
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "version,change",
+    [
+        (None, {"before": None, "after": {"name": "logs"}, "destructive": False}),
+        ('"5"', {"after": {"name": "logs"}, "destructive": False}),
+        ('"5"', {"before": None, "after": {"name": "other"}, "destructive": False}),
+        ('"5"', {"before": None, "after": {"name": "logs"}, "destructive": 0}),
+    ],
+)
+def test_catalog_incomplete_confirmation(
+    make_client: Any, dry_run: bool, version: str | None, change: dict[str, Any]
+) -> None:
+    headers = {"etag": version} if version else {}
+    client = make_client(lambda _: httpx.Response(200, json=change, headers=headers))
+    with pytest.raises(ProtocolError) as caught:
+        client.table("logs").catalog().apply({"name": "logs"}, dry_run=dry_run)
+    assert caught.value.outcome == (None if dry_run else "unknown")
+    assert not caught.value.retryable

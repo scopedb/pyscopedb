@@ -1,5 +1,6 @@
 """Query ScopeDB and append rows from Python applications."""
 
+from ._catalog import Catalog, CatalogResource, CatalogResult, CatalogSnapshot
 from ._client import Client, StatementHandle, Table
 from ._errors import (
     APIError,
@@ -18,6 +19,10 @@ from ._table import AppendResult, TableStats
 __all__ = [
     "APIError",
     "AppendResult",
+    "Catalog",
+    "CatalogResource",
+    "CatalogResult",
+    "CatalogSnapshot",
     "Client",
     "DiagnosticAnnotation",
     "Field",
